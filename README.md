@@ -14,6 +14,11 @@ MCP server: any client that can launch a local MCP server can use it. Built and 
 - Named tool errors instead of silent failures or empty answers
 - Zero configuration beyond the login — the Muse page selectors are built in
 
+![MCP Inspector connected to muse-mcp, listing the ask_muse tool and its schema](docs/screenshot-tools.png)
+
+*MCP Inspector 2.18.0 connected to this server. The capture is against the bundled test fixture in
+`stub/`, not a live Muse account: it shows the tool exactly as a client sees it.*
+
 ## The tool
 
 ### `ask_muse`
