@@ -1,0 +1,45 @@
+{
+  "name": "muse-mcp",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "MCP server for Muse (muse.ai): one ask_muse tool that drives the Muse web chat in a browser and returns the reply as text.",
+  "main": "server.js",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "login": "node login-and-probe.js",
+    "test": "node test/stub-test.mjs && node test/env-test.mjs",
+    "setup": "node setup.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "playwright": "^1.65.2",
+    "yaml": "^2.9.1",
+    "zod": "^4.6.7"
+  },
+  "license": "MIT",
+  "author": "Hossam Aman",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/am94an/muse-mcp.git"
+  },
+  "homepage": "https://github.com/am94an/muse-mcp#readme",
+  "bugs": {
+    "url": "https://github.com/am94an/muse-mcp/issues"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "muse",
+    "muse-ai",
+    "ai-agent",
+    "browser-automation",
+    "playwright",
+    "hermes-agent",
+    "opencode",
+    "nodejs"
+  ]
+}

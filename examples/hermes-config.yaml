@@ -1,0 +1,15 @@
+# ~/.hermes/config.yaml
+# Merge under the existing mcp_servers: key (do not add a second mcp_servers: line).
+# Backslashes are literal inside single quotes, so keep these in single quotes.
+mcp_servers:
+  muse:
+    command: 'node'
+    args: ['C:\muse-mcp\server.js']
+    cwd: 'C:\muse-mcp'
+    env:
+      MUSE_USER_DATA_DIR: 'C:\muse-mcp\browser-profile'
+      MUSE_CHAT_URL: 'https://muse.ai/'
+      MUSE_HEADLESS: 'false'
+      MUSE_TIMEOUT_MS: '180000'
+    timeout: 240
+    idle_timeout_seconds: 900

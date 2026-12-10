@@ -1,0 +1,266 @@
+# muse-mcp
+
+An MCP server for **Muse** (muse.ai): it exposes one tool, `ask_muse`, that sends a prompt to the
+Muse web chat in a real browser and returns the assistant's reply as text.
+
+Muse has no public API and no API key, so this drives the web client the way a person does — Playwright,
+a persistent Chromium profile you sign into once, and the reply read out of the page. It is a stdio
+MCP server: any client that can launch a local MCP server can use it. Built and tested with
+**Hermes Agent** and **OpenCode**.
+
+- Model Context Protocol server, stdio transport, no network listener
+- One tool, one prompt in, one answer out
+- Persistent browser profile: you log in to Muse once
+- Named tool errors instead of silent failures or empty answers
+- Zero configuration beyond the login — the Muse page selectors are built in
+
+## The tool
+
+### `ask_muse`
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `prompt` | string | yes | The task or question to send to Muse. |
+| `context` | string | no | Context prepended to the prompt, separated by a blank line (file contents, earlier steps, a spec). |
+
+Returns the assistant reply as plain text. If a single Muse turn arrives as several bubbles, all of
+them come back in order. Every failure is an MCP tool error whose message starts with a stable code:
+
+| Code | Meaning |
+| --- | --- |
+| `MUSE_NEEDS_APPROVAL` | Muse stopped and is asking you something in the app. The error quotes what the page is asking. |
+| `MUSE_NOT_LOGGED_IN` | The saved session is gone. Run `npm run login`. |
+| `MUSE_NO_REPLY` | The prompt went out but nothing came back. |
+| `MUSE_TIMEOUT` | No finished reply within the cap. Carries whatever Muse had written when the clock ran out. |
+| `MUSE_SEND_FAILED` | The prompt never reached the chat. |
+| `MUSE_PAGE_LOAD` | The chat page did not load. |
+| `MUSE_INPUT_NOT_FOUND` | The composer selector did not match (Muse changed its page). |
+| `MUSE_BROWSER` | Anything else from the browser layer. |
+
+## Requirements
+
+- Node.js 18 or newer
+- Windows 10/11, macOS, or Linux
+- A Muse account at [muse.ai](https://muse.ai/)
+- About 200 MB of disk for the Chromium build Playwright downloads
+
+## Install
+
+### Windows, one step
+
+Unzip the folder anywhere and double-click **`setup.cmd`**. Then sign in to Muse in the window it
+opens and press Enter. That is the whole install.
+
+`setup.cmd` checks for Node, installs the dependencies, downloads Chromium, adds the tool to
+`~/.hermes/config.yaml` and to `opencode.json` when those files already exist, and starts the one-time
+login. It never rewrites a config file it cannot parse: it writes the block beside the file and tells
+you where to paste it, and it keeps a `.before-muse` backup of any file it does edit.
+
+### Manual, any OS
+
+```bash
+npm install
+npx playwright install chromium
+npm run login     # sign in to Muse once, press Enter
+```
+
+`npm run login` opens Chromium with the persistent profile in `browser-profile/` and waits. Everything
+after that reuses the session. The same command prints candidate page selectors if Muse ever changes
+its markup.
+
+## Register it in a client
+
+### Hermes Agent
+
+`~/.hermes/config.yaml`, under the existing `mcp_servers:` key:
+
+```yaml
+mcp_servers:
+  muse:
+    command: 'node'
+    args: ['C:\muse-mcp\server.js']
+    cwd: 'C:\muse-mcp'
+    env:
+      MUSE_USER_DATA_DIR: 'C:\muse-mcp\browser-profile'
+      MUSE_CHAT_URL: 'https://muse.ai/'
+      MUSE_HEADLESS: 'false'
+      MUSE_TIMEOUT_MS: '180000'
+    timeout: 240
+    idle_timeout_seconds: 900
+```
+
+Then `/reload mcp` in a running session. `timeout` is Hermes' tool-call timeout in seconds; if your
+build reads it in milliseconds, use `240000`.
+
+### OpenCode
+
+`opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "muse": {
+        "type": "local",
+        "command": ["node", "C:\\muse-mcp\\server.js"],
+        "cwd": "C:\\muse-mcp",
+        "environment": {
+          "MUSE_USER_DATA_DIR": "C:\\muse-mcp\\browser-profile",
+          "MUSE_CHAT_URL": "https://muse.ai/",
+          "MUSE_HEADLESS": "false",
+          "MUSE_TIMEOUT_MS": "180000"
+        },
+        "codemode": false
+      }
+    }
+  }
+}
+```
+
+`codemode: false` exposes the tool directly instead of through Code Mode.
+
+### Any other MCP client
+
+Most clients take a stdio server as a command plus arguments and an environment map:
+
+```json
+{
+  "mcpServers": {
+    "muse": {
+      "command": "node",
+      "args": ["/absolute/path/to/muse-mcp/server.js"],
+      "env": { "MUSE_USER_DATA_DIR": "/absolute/path/to/muse-mcp/browser-profile" }
+    }
+  }
+}
+```
+
+## Example
+
+The server advertises exactly one tool:
+
+```json
+{
+  "tools": [
+    {
+      "name": "ask_muse",
+      "description": "Send a task to the Muse web chat in a browser and return the assistant reply as plain text. ...",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": { "type": "string", "minLength": 1 },
+          "context": { "type": "string" }
+        },
+        "required": ["prompt"]
+      }
+    }
+  ]
+}
+```
+
+A call:
+
+```json
+{ "name": "ask_muse", "arguments": { "prompt": "Reply with exactly: PONG-1 and nothing else." } }
+```
+
+and the result:
+
+```json
+{ "content": [{ "type": "text", "text": "PONG-1" }] }
+```
+
+That pair is from the first live check against the real Muse chat: the reply bubble was complete and
+visible three seconds after the prompt was sent.
+
+## How it works
+
+1. Launches Chromium with a persistent user-data directory, so the Muse session survives restarts.
+2. Opens the chat (`https://muse.ai/` — the site root is the chat), waits for the composer.
+3. Types the prompt (with `context` first, if given) and clicks the send button, or presses Enter.
+4. Waits for a new assistant bubble, then returns it once its text has stopped changing and nothing on
+   the page says Muse is still working: no skeleton in the newest bubble, no visible stop control, no
+   disabled composer.
+5. Closes the browser. Calls are serialised, because one profile cannot serve two at once.
+
+Two behaviours worth knowing:
+
+- **Approval prompts are detected structurally.** A dialog, overlay or alert that appears after the
+  prompt went out and was not there before is treated as Muse asking the user something, and its own
+  text comes back in a `MUSE_NEEDS_APPROVAL` error. No Muse-specific selector is needed;
+  `MUSE_SELECTOR_APPROVAL` overrides it if the exact markup is known.
+- **A stripped environment is repaired.** Some MCP hosts pass a server only the variables from its
+  config instead of their whole environment. The server fills in what Chromium needs (`SYSTEMROOT`,
+  `USERPROFILE`, `TEMP`, `PATH` on Windows) and never overwrites a variable that is already set.
+
+## Configuration
+
+Everything is optional; the defaults are the values verified against the live page.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `MUSE_CHAT_URL` | `https://muse.ai/` | Page to open. |
+| `MUSE_USER_DATA_DIR` | `./browser-profile` | Persistent Chromium profile (the saved login). |
+| `MUSE_HEADLESS` | `false` | `true` hides the browser window. |
+| `MUSE_TIMEOUT_MS` | `180000` | Hard cap per call, milliseconds. Raise it for long agentic tasks. |
+| `MUSE_SETTLE_MS` | `6000` | Reply text must be unchanged this long before it is returned. |
+| `MUSE_SEND_WAIT_MS` | `20000` | How long to wait for the prompt to appear in the chat. |
+| `MUSE_SELECTOR_INPUT` | `textarea[placeholder="Message"]` | Composer. |
+| `MUSE_SELECTOR_SEND` | `button[aria-label="Send"]` | Send button. Empty string = press Enter. |
+| `MUSE_SELECTOR_REPLY` | `[data-message-item="true"][data-message-role="assistant"]` | Assistant bubbles. |
+| `MUSE_SELECTOR_STREAMING` | `[data-slot="skeleton"]` | "Still writing", checked inside the newest bubble. |
+| `MUSE_SELECTOR_STOP` | `button[aria-label*="stop" i]` | A visible stop control means still working. |
+| `MUSE_SELECTOR_APPROVAL` | *(empty)* | Optional exact selector for the approval card. |
+| `MUSE_APPROVAL_TEXT` | *(empty)* | Optional regex on page text for the approval prompt. |
+
+## Limitations
+
+- **It drives a web UI, so Muse can break it.** The selectors and the settle rule were confirmed
+  against the live chat on 10 December 2026. If Muse redesigns its page, `npm run login` prints
+  candidate selectors and the `MUSE_SELECTOR_*` variables are the fix. This is not a supported API.
+- **Muse can stop and ask for approval.** Muse runs on its own cloud machine and some actions need the
+  account holder to approve them. The tool reports `MUSE_NEEDS_APPROVAL` with the page's own wording
+  instead of hanging, but it cannot approve anything for you.
+- **Text only.** Files, images and artifacts Muse creates stay in Muse's own environment. Nothing is
+  downloaded, and there is no tool calling: the client does the work, Muse answers.
+- **One call at a time, one browser per call.** A call costs a browser launch and a page load.
+- **Automating your own account carries risk.** Muse's terms may treat scripted traffic as abuse, and
+  an account can be limited or suspended. That risk is yours to accept before you use it on an account
+  you care about. Nothing here tries to hide the traffic or get past a check.
+- **Not a Muse API client.** It does not call or replay Muse's internal endpoints; it operates the page
+  in a browser.
+
+## Development
+
+```bash
+npm test
+```
+
+Fifteen checks, no network. Eleven drive the real server over stdio against `stub/muse-chat.html`, a
+local `file://` fixture that mimics the chat: tool surface, a reply with context, a turn split into two
+bubbles, a turn that pauses mid-answer with a stop control up, approval by selector, approval found
+with no selector, no reply, a timeout with partial state, a send that never lands, an empty prompt
+rejected by the schema, a missing session. Four more cover the environment repair, including a server
+started with nothing but its `MUSE_*` variables still launching Chromium.
+
+```
+server.js            MCP server, tool registration, error mapping
+muse-browser.js      Playwright automation and reply extraction
+env-repair.js        fills in a stripped environment before Chromium starts
+login-and-probe.js   one-time login, and a selector probe for when the page changes
+setup.mjs/.cmd       the Windows one-step installer
+stub/                the local fixture the tests drive
+test/                the test suite
+examples/            ready-to-paste client config
+```
+
+## Contributing
+
+Issues and pull requests are welcome. For a page change, the useful report includes the output of
+`npm run login` (it lists candidate selectors) and the `MUSE_*` error code you saw. Run `npm test`
+before sending a pull request; it needs no Muse account and no network.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

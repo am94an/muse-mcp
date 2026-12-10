@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Muse chat (stub fixture)</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #f6f6f7; }
+  header { padding: 12px 16px; background: #111; color: #fff; font-size: 14px; }
+  #login-wall { display: none; padding: 40px; text-align: center; font-size: 18px; }
+  #app { padding: 16px; max-width: 760px; }
+  #messages { min-height: 240px; }
+  .message { margin: 10px 0; padding: 10px 12px; border-radius: 10px; max-width: 90%; white-space: pre-wrap; }
+  .message.user { background: #dfe7ff; margin-left: auto; }
+  .message.assistant { background: #fff; border: 1px solid #e3e3e6; }
+  .composer { display: flex; gap: 8px; margin-top: 12px; }
+  textarea { flex: 1; height: 64px; padding: 8px; font: inherit; }
+  button { padding: 0 18px; font: inherit; }
+</style>
+</head>
+<body>
+<header>Muse chat - STUB FIXTURE (no network, no Muse servers)</header>
+<div id="login-wall">Please sign in to continue.</div>
+<div id="overlay" role="dialog" aria-modal="true" style="display:none;border:2px solid #c60;padding:16px;margin:12px;background:#fff">Muse wants to connect to Google Drive and read report.md before it can continue. <button id="approve">Approve</button> <button id="deny">Deny</button></div>
+<div id="approval" style="display:none;border:2px solid #c60;padding:12px;margin:12px;background:#fff8e6">Approve: Muse wants to connect to Google Drive and read report.md before it can continue.</div>
+<div id="app">
+  <div id="messages"></div>
+  <div class="composer">
+    <textarea id="prompt" placeholder="Ask Muse anything"></textarea>
+    <button id="stop" type="button" aria-label="Stop" style="display:none">Stop</button>
+    <button id="send" type="button">Send</button>
+  </div>
+</div>
+<script>
+  const mode = new URLSearchParams(location.search).get('mode') || 'ok';
+  const messages = document.getElementById('messages');
+  const prompt = document.getElementById('prompt');
+  const send = document.getElementById('send');
+
+  if (mode === 'login') {
+    document.getElementById('login-wall').style.display = 'block';
+    document.getElementById('app').style.display = 'none';
+  }
+
+
+  function addMessage(role, text) {
+    const el = document.createElement('div');
+    el.className = 'message ' + role;
+    el.dataset.messageItem = 'true';
+    el.dataset.messageRole = role;
+    el.textContent = text;
+    messages.appendChild(el);
+    return el;
+  }
+
+  send.addEventListener('click', sendPrompt);
+  prompt.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendPrompt(); }
+  });
+
+  function sendPrompt() {
+    const text = prompt.value.trim();
+    if (!text) return;
+    if (mode === 'nosend') return; // composer swallows the send: nothing reaches the chat
+    prompt.value = '';
+    addMessage('user', text);
+    if (mode === 'silent') return;
+    if (mode === 'approval') {
+      document.getElementById('approval').style.display = 'block'; // card with a known selector
+      return;
+    }
+    if (mode === 'overlay') {
+      document.getElementById('overlay').style.display = 'block'; // dialog nobody knew the markup of
+      return;
+    }
+
+    if (mode === 'stopbusy') {
+      // Streams the first half, pauses longer than any sane settle window, then finishes.
+      const reply = addMessage('assistant', '');
+      reply.dataset.streaming = 'true';
+      const stop = document.getElementById('stop');
+      stop.style.display = 'inline-block';
+      const full = 'FIRST-HALF ' + 'x'.repeat(20) + ' SECOND-HALF-TAIL';
+      reply.textContent = full.slice(0, 12);
+      setTimeout(() => {
+        reply.textContent = full;
+        delete reply.dataset.streaming;
+        stop.style.display = 'none';
+      }, 1800);
+      return;
+    }
+
+    const reply = addMessage('assistant', '');
+    reply.dataset.streaming = 'true';
+    const canned =
+      'STUB REPLY. I received ' + text.length + ' characters. First line of what I got: ' +
+      text.split('\n')[0].slice(0, 120) + '\nEcho of the whole prompt follows:\n' + text;
+    const step = mode === 'slow' ? 400 : 120;
+    let i = 0;
+    const timer = setInterval(() => {
+      i = Math.min(canned.length, i + 8);
+      reply.textContent = canned.slice(0, i);
+      if (i >= canned.length) {
+        clearInterval(timer);
+        delete reply.dataset.streaming;
+        reply.dataset.done = 'true';
+        if (mode === 'multi') {
+          // A single turn arriving as two bubbles, the way a long Muse answer can.
+          const second = addMessage('assistant', 'SECOND-BUBBLE: same turn, second message.');
+          second.dataset.messageItem = 'true';
+          second.dataset.messageRole = 'assistant';
+        }
+      }
+    }, step);
+  }
+</script>
+</body>
+</html>

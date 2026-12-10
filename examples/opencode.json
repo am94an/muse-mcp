@@ -1,0 +1,19 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "muse": {
+        "type": "local",
+        "command": ["node", "C:\\muse-mcp\\server.js"],
+        "cwd": "C:\\muse-mcp",
+        "environment": {
+          "MUSE_USER_DATA_DIR": "C:\\muse-mcp\\browser-profile",
+          "MUSE_CHAT_URL": "https://muse.ai/",
+          "MUSE_HEADLESS": "false",
+          "MUSE_TIMEOUT_MS": "180000"
+        },
+        "codemode": false
+      }
+    }
+  }
+}
