@@ -28,6 +28,10 @@
 <div id="overlay" role="dialog" aria-modal="true" style="display:none;border:2px solid #c60;padding:16px;margin:12px;background:#fff">Muse wants to connect to Google Drive and read report.md before it can continue. <button id="approve">Approve</button> <button id="deny">Deny</button></div>
 <div id="approval" style="display:none;border:2px solid #c60;padding:12px;margin:12px;background:#fff8e6">Approve: Muse wants to connect to Google Drive and read report.md before it can continue.</div>
 <div id="app">
+  <div id="chat-bar" style="display:none;margin-bottom:12px;display:none">
+    <button id="new-chat" type="button" aria-label="New chat">New chat</button>
+    <div id="chat-list" style="margin-top:8px;font-size:13px"></div>
+  </div>
   <div id="messages"></div>
   <div class="composer">
     <textarea id="prompt" placeholder="Ask Muse anything"></textarea>
@@ -45,6 +49,62 @@
   const tag = localStorage.getItem('muse-stub-tag') || 'no-tag';
   const delayMs = Math.max(0, Number(params.get('delay') || 0));
   const messages = document.getElementById('messages');
+  // Chats: when the mode models them, every chat has its own address (?chat=<id>) and its own stored
+  // history, the way a real chat product does. A fresh chat starts empty.
+  const chatEnabled = mode.startsWith('chats');
+  const chatStoreKey = (id) => 'muse-stub-chat-' + id;
+  const readChat = (id) => { try { return JSON.parse(localStorage.getItem(chatStoreKey(id)) || '[]'); } catch (e) { return []; } };
+  const writeChat = (id, list) => localStorage.setItem(chatStoreKey(id), JSON.stringify(list));
+  let activeChat = params.get('chat') || 'main';
+  if (chatEnabled) {
+    document.getElementById('chat-bar').style.display = 'block';
+    if (mode === 'chats-noaffordance') {
+      // A page that offers no way to start a chat of your own: the fallback mode has to cope.
+      document.getElementById('new-chat').style.display = 'none';
+    }
+    document.getElementById('new-chat').addEventListener('click', () => {
+      activeChat = 'c' + Math.random().toString(36).slice(2, 8);
+      const url = new URL(location.href);
+      url.searchParams.set('chat', activeChat);
+      history.pushState({ chat: activeChat }, '', url);
+      messages.innerHTML = '';
+      renderChatList();
+    });
+    for (const entry of readChat(activeChat)) addMessage(entry.role, entry.text);
+    const pendingKey = 'muse-stub-chat-pending-' + activeChat;
+    const pendingRaw = localStorage.getItem(pendingKey);
+    if (pendingRaw) {
+      try {
+        const p = JSON.parse(pendingRaw);
+        if (Date.now() >= p.completesAt) {
+          localStorage.removeItem(pendingKey);
+          addMessage('assistant', p.reply);
+          const list = readChat(activeChat);
+          list.push({ role: 'assistant', text: p.reply });
+          writeChat(activeChat, list);
+        } else {
+          document.getElementById('approval').style.display = 'block';
+        }
+      } catch (e) {
+        localStorage.removeItem(pendingKey);
+      }
+    }
+  }
+  function renderChatList() {
+    const list = document.getElementById('chat-list');
+    if (!list || mode === 'chats-noaffordance') return;
+    list.innerHTML = '';
+    const ids = Object.keys(localStorage).filter((k) => k.startsWith('muse-stub-chat-')).map((k) => k.replace('muse-stub-chat-', ''));
+    for (const id of ids.slice(0, 8)) {
+      const a = document.createElement('a');
+      const url = new URL(location.href);
+      url.searchParams.set('chat', id);
+      a.href = url.pathname + url.search;
+      a.textContent = 'chat ' + id;
+      a.style.display = 'block';
+      list.appendChild(a);
+    }
+  }
   const prompt = document.getElementById('prompt');
   const send = document.getElementById('send');
 
@@ -85,8 +145,13 @@
     if (!text) return;
     if (mode === 'nosend') return; // composer swallows the send: nothing reaches the chat
     prompt.value = '';
+    if (chatEnabled) {
+      const list = readChat(activeChat);
+      list.push({ role: 'user', text: text });
+      writeChat(activeChat, list);
+    }
     const sentBubble = addMessage('user', text);
-    if (mode === 'rewrite') {
+    if (mode === 'rewrite' || mode === 'chats-rewrite') {
       // The bubble that carried the prompt changes after it was sent. The structural turn check must
       // then refuse to attribute the reply to this request: that is the fail-closed path.
       setTimeout(() => { sentBubble.textContent = 'something else entirely'; }, 200);
@@ -120,9 +185,19 @@
     const sends = Number(localStorage.getItem('muse-stub-sends') || 0) + 1;
     localStorage.setItem('muse-stub-sends', String(sends));
     const canned =
-      'ACCOUNT-TAG: ' + tag + '\nSENDS: ' + sends + '\nSTUB REPLY. I received ' + text.length + ' characters. First line of what I got: ' +
+      'ACCOUNT-TAG: ' + tag + '\nSENDS: ' + sends + (chatEnabled ? '\nCHAT: ' + activeChat : '') +
+      '\nSTUB REPLY. I received ' + text.length + ' characters. First line of what I got: ' +
       text.split('\n')[0].slice(0, 120) + '\nEcho of the whole prompt follows:\n' + text;
 
+    if (mode === 'chats-approval') {
+      // The turn stops in this chat for an approval answered in the Muse client. The chat keeps it.
+      localStorage.setItem(
+        'muse-stub-chat-pending-' + activeChat,
+        JSON.stringify({ reply: canned, completesAt: Date.now() + 1200 })
+      );
+      document.getElementById('approval').style.display = 'block';
+      return;
+    }
     if (mode === 'approval-then-reply') {
       // The turn stops for an approval that is answered in the Muse client, not here. The conversation
       // keeps the turn; a later page load finishes it. This is what the resume path has to read.
@@ -146,6 +221,12 @@
         clearInterval(timer);
         delete reply.dataset.streaming;
         reply.dataset.done = 'true';
+        if (chatEnabled) {
+          const list = readChat(activeChat);
+          list.push({ role: 'assistant', text: reply.textContent });
+          writeChat(activeChat, list);
+          renderChatList();
+        }
         if (mode === 'multi') {
           // A single turn arriving as two bubbles, the way a long Muse answer can.
           const second = addMessage('assistant', 'SECOND-BUBBLE: same turn, second message.');
@@ -157,6 +238,7 @@
     };
     if (delayMs > 0) setTimeout(emit, delayMs); else emit();
   }
+  renderChatList();
   // Restore a turn left waiting for approval: the conversation keeps it, the page does not.
   if (params.get('forget') === '1') localStorage.removeItem('muse-stub-pending');
   if (params.get('impostor') === '1') {

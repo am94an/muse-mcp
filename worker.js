@@ -5,12 +5,13 @@
 // tools instead of a lost tool call.
 //
 // Protocol: newline-delimited JSON.
-//   in : {type:'ask', id, prompt, context, resumeId} | {type:'resume', id, resumeId} | {type:'ping'}
+//   in : {type:'ask', id, prompt, context, resumeId} | {type:'resume', id, resumeId} | {type:'inspect', id}
+//        | {type:'ping'}
 //   out: {type:'ready'} | {type:'state', id, state, ...} | {type:'result', id, reply, turn}
-//        | {type:'error', id, code, stage, classification, message}
+//        | {type:'inspect-result', id, report} | {type:'error', id, code, stage, classification, message}
 import path from 'node:path';
 import readline from 'node:readline';
-import { askMuse, configFromEnv, MuseError } from './muse-browser.js';
+import { askMuse, configFromEnv, inspectChat, MuseError } from './muse-browser.js';
 
 const send = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);
 
@@ -60,6 +61,15 @@ function reportError(id, stage, err) {
   });
 }
 
+async function runInspect(id) {
+  try {
+    const report = await inspectChat({ cfg, log });
+    send({ type: 'inspect-result', id, report });
+  } catch (err) {
+    reportError(id, 'inspect', err);
+  }
+}
+
 async function run(id, payload, stage) {
   try {
     const result = await askMuse({
@@ -67,6 +77,7 @@ async function run(id, payload, stage) {
       context: payload.context,
       cfg,
       resumeId: payload.resumeId || null,
+      mode: payload.mode || null,
       log,
       onEvent: (event) => {
         if (event.type === 'sent') {
@@ -99,6 +110,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   }
   if (msg.type === 'ask') {
     run(msg.id, msg, 'ask');
+    return;
+  }
+  if (msg.type === 'inspect') {
+    // Read-only: the same profile and page, no prompt, no approval answered, nothing resumed.
+    runInspect(msg.id);
     return;
   }
   if (msg.type === 'resume') {

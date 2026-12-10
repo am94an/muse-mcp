@@ -13,6 +13,7 @@ MCP server: any client that can launch a local MCP server can use it. Built and 
 - `ask_muse`: one prompt in, one answer out
 - `muse_ask` and `muse_request`: a request id and its state, so a long answer cannot time a client out
 - `muse_status`: readiness, reported apart from queue acceptance
+- `muse_inspect`: a read-only look at the chat, which cannot send anything
 - Persistent browser profile: you log in to Muse once
 - Named tool errors instead of silent failures or empty answers
 - Zero configuration beyond the login — the Muse page selectors are built in
@@ -56,6 +57,21 @@ what you want when an answer can outlive a client timeout.
 | `muse_request` | Reads one request: state, stage, the reply when it is verified, or the named error. |
 | `muse_resume` | Continues a request the user approved in Muse. It never sends the prompt again. |
 | `muse_status` | Worker readiness per account (with the worker's pid), the request in flight, and how many are in each state. |
+| `muse_inspect` | Read-only: opens the saved profile, goes to the configured chat and reports its structure. It sends no prompt, answers no approval and resumes nothing; if any step reached for a write it stops and says so. |
+
+### Which chat a request runs in
+
+`mode` is a per-request choice, and every result says which one produced it:
+
+- `persistent` (the default): the existing chat. Context is kept, and a reply is tied to the request by
+  structure: the bubble carrying the prompt must still hold it, new assistant bubbles must appear, and the
+  text must read the same twice. When that does not hold, the text still comes back, flagged
+  `UNVERIFIED (<check>)` with the failing check named.
+- `fresh`: a new chat is started for the request (needs `MUSE_SELECTOR_NEW_CHAT`), so the chat itself is the
+  proof and the structural checks are not needed. The chat's address is recorded with the request, which is
+  how a resume after a restart reads that same chat without sending anything.
+
+Neither mode ever sends the same prompt twice after an unknown outcome, and that guard survives a restart.
 
 States: `queued`, `sent`, `waiting-approval`, `running`, `done`, `unverified`, `failed`, `uncertain`.
 Queue acceptance is not readiness: `muse_ask` reports `queued` and the worker state as two fields.

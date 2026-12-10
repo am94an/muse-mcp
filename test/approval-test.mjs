@@ -124,19 +124,21 @@ await withServer(single, async (client) => {
   assert.match(text(waiting), new RegExp(requestId));
   pass('resume before approval says still waiting', 'no send');
 
-  // A reply appearing is NOT returned: no stable turn id exists, so it cannot be attributed.
+  // A reply appearing is returned only as an explicit unverified result, with the failing check named.
   await new Promise((r) => setTimeout(r, 3500));
   const done = await ask(client, { prompt: PROMPT, resume: requestId });
-  assert.equal(done.isError, true, 'an unverifiable reply must not be returned as the result');
-  assert.match(text(done), /^MUSE_RESULT_UNVERIFIED/);
-  assert.ok(!text(done).includes('STUB REPLY'), 'the reply text must not be passed off as the result');
-  assert.match(text(done), /original Muse conversation/);
-  pass('an unverifiable reply is refused, not returned', 'no text handed back, no send');
+  assert.ok(!done.isError, 'the unverified reply comes back so the caller can decide');
+  assert.match(text(done), /^UNVERIFIED \(/, 'the flag is the first thing in the result');
+  assert.match(text(done), /promptItemMatches|replyBubbles|textStable|unknown/, 'and it names the failed check');
+  assert.match(text(done), /Treat it as unconfirmed/);
+  assert.match(text(done), /STUB REPLY/, 'the text itself is there, after the flag');
+  pass('an unverifiable reply is returned flagged', 'text back, unconfirmed, failing check named');
 
+  // An unverified outcome counts as unknown, so the same prompt is refused from then on, restart or not.
   const closed = await ask(client, { prompt: PROMPT, resume: requestId });
   assert.equal(closed.isError, true);
-  assert.match(text(closed), /^MUSE_REQUEST_CLOSED/);
-  pass('resuming a finished request is refused', 'no send');
+  assert.match(text(closed), /^MUSE_OUTCOME_UNCERTAIN/);
+  pass('resuming an unverified request is refused', 'the guard holds: no send');
 
 });
 
@@ -152,7 +154,7 @@ await withServer(single, async (client) => {
   const again = await ask(client, { prompt: PROMPT });
   assert.equal(again.isError, true, 'an unknown outcome must not be repeated');
   assert.match(text(again), /^MUSE_OUTCOME_UNCERTAIN/);
-  assert.match(text(again), new RegExp(requestId));
+  assert.match(text(again), /req_[0-9a-f]{8}_[0-9a-f]{4}/, 'the refusal names the request it is holding');
   assert.ok(!text(again).includes('STUB REPLY'));
   pass('the same prompt is not resent after an unknown outcome', 'named error, no send');
 
@@ -178,11 +180,14 @@ await withServer(
     const id = text(first).match(/Request id ([0-9a-f]{12})/)[1];
     await new Promise((r) => setTimeout(r, 3200)); // the turn finishes, but an older identical one now sits in its place
     const res = await ask(client, { prompt: 'the same request as last week', resume: id });
-    assert.equal(res.isError, true, 'a reply that cannot be tied to the turn must not be returned');
-    assert.match(text(res), /^MUSE_RESULT_UNVERIFIED/);
-    assert.ok(!text(res).includes('OLD TURN REPLY'), 'the earlier identical turn must not be passed off as the answer');
-    assert.match(text(res), /original Muse conversation/);
-    pass('an identical earlier turn is never read as the answer', 'unverified, no send');
+    assert.ok(!res.isError, 'the text comes back so the caller can decide');
+    assert.match(text(res), /^UNVERIFIED \(turnIdentity\)/, 'and it is flagged with the check that failed');
+    assert.match(text(res), /may belong to a different turn/, 'the flag says the text may not be this turn');
+    assert.ok(
+      text(res).indexOf('UNVERIFIED') < text(res).indexOf('OLD TURN REPLY'),
+      'the flag comes before the text it is about'
+    );
+    pass('an identical earlier turn is flagged, never presented as the answer', 'UNVERIFIED (turnIdentity), no send');
   }
 );
 assert.equal(await readSends(impostorProfile), 1, 'the impostor case sent exactly once');

@@ -74,7 +74,7 @@ export class RequestStore {
     }
   }
 
-  create({ hash, account, promptChars, resumeId = null }) {
+  create({ hash, account, promptChars, resumeId = null, chatMode = null }) {
     const id = `req_${hash.slice(0, 8)}_${Math.random().toString(16).slice(2, 6)}`;
     const at = new Date().toISOString();
     const record = {
@@ -83,6 +83,8 @@ export class RequestStore {
       account: account || null,
       promptChars,
       resumeId,
+      // Which chat the request was told to run in, so a report can say where a result came from.
+      chatMode: chatMode || null,
       status: 'queued',
       stage: 'queued',
       createdAt: at,

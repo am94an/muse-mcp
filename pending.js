@@ -15,7 +15,7 @@ const fileFor = (profileDir, id) => path.join(dirFor(profileDir), `${id}.json`);
 
 export const hashText = (text) => crypto.createHash('sha256').update(String(text)).digest('hex');
 
-export function recordPending({ profileDir, account, promptHash, promptLength, occurrence, sentAt }) {
+export function recordPending({ profileDir, account, promptHash, promptLength, occurrence, sentAt, chatMode, chatIdentity }) {
   const id = hashText(`${account || 'default'}|${sentAt}|${promptHash}`).slice(0, 12);
   fs.mkdirSync(dirFor(profileDir), { recursive: true });
   const record = {
@@ -26,6 +26,10 @@ export function recordPending({ profileDir, account, promptHash, promptLength, o
     occurrence,
     sentAt,
     status: 'waiting',
+    // Which chat this turn lives in, when the request ran in its own chat. The chat is what ties a
+    // later resume to this request without keeping any of the conversation.
+    chatMode: chatMode || null,
+    chatIdentity: chatIdentity || null,
   };
   fs.writeFileSync(fileFor(profileDir, id), JSON.stringify(record, null, 2));
   return record;

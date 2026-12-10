@@ -137,15 +137,18 @@ try {
       const asked = await json(client, 'muse_ask', { prompt: 'the boundary moves' });
       const settled = await poll(client, asked.requestId);
       assert.equal(settled.status, 'unverified', `expected unverified, got ${settled.status}`);
-      assert.equal(settled.reply, null, 'no reply text is exposed for an unverified turn');
+      assert.match(settled.reply, /STUB REPLY/, 'the text is returned so the caller can decide');
+      assert.equal(settled.attribution, 'unverified', 'and it is labelled unverified');
+      assert.equal(settled.chatMode, 'persistent', 'the report says which chat mode produced it');
       assert.equal(settled.turn.kind, 'unverified');
       assert.equal(settled.turn.promptItemMatches, false, 'the reason is recorded');
       assert.match(settled.error.code, /^MUSE_RESULT_UNVERIFIED$/);
-      const blocking = await client.callTool({ name: 'ask_muse', arguments: { prompt: 'the boundary moves again' } });
-      assert.equal(blocking.isError, true);
-      assert.match(text(blocking), /^MUSE_RESULT_UNVERIFIED/);
-      assert.ok(!text(blocking).includes('STUB REPLY'), 'the reply text must not leak through the blocking path');
-      pass('fail-closed attribution', 'unverified turn: no text, reason recorded');
+      // The guard is unchanged: the same prompt is never sent again on an unknown outcome.
+      const again = await client.callTool({ name: 'ask_muse', arguments: { prompt: 'the boundary moves' } });
+      assert.equal(again.isError, true);
+      assert.match(text(again), /MUSE_OUTCOME_UNCERTAIN/);
+      assert.ok(!text(again).includes('STUB REPLY'), 'the refusal carries no reply text');
+      pass('unverified reply is returned, flagged, and never resent', 'text back with attribution=unverified');
     });
   }
 
@@ -285,6 +288,215 @@ try {
       }
     );
   }
+  // 8. An attribution failure names the condition that failed and carries counts only.
+  {
+    const profile = profileFor('named');
+    await withServer({ MUSE_CHAT_URL: stubUrl('rewrite'), MUSE_USER_DATA_DIR: profile }, async (client) => {
+      const prompt = 'a prompt that will be rewritten';
+      const asked = await json(client, 'muse_ask', { prompt });
+      const settled = await poll(client, asked.requestId);
+      assert.equal(settled.status, 'unverified');
+      assert.equal(settled.turn.failedCondition, 'promptItemMatches', 'the failing condition is named');
+      assert.equal(typeof settled.turn.itemsInPage, 'number', 'how many items the page held');
+      assert.equal(typeof settled.turn.promptItemsMatchingHash, 'number', 'how many items held the prompt');
+      assert.equal(typeof settled.turn.replyBubbles, 'number');
+      assert.equal(typeof settled.turn.textStable, 'boolean');
+      assert.equal(typeof settled.turn.stableWindowMs, 'number');
+      assert.ok(settled.turn.secondReadAt, 'when the second read happened');
+      const message = settled.error.message;
+      assert.match(message, /promptItemMatches=/, 'the message names the condition');
+      assert.match(message, /replyBubbles=\d+/);
+      assert.match(message, /textStable=(true|false)/);
+      assert.match(message, /itemsInPage=\d+/);
+      assert.ok(!message.includes('STUB REPLY'), 'no page text in the message');
+      assert.ok(!message.includes(prompt), 'no prompt text in the message');
+      assert.ok(!message.includes(workspace), 'no path in the message');
+      assert.ok(!/\.message\.assistant|#prompt|#send/.test(message), 'no selectors in the message');
+      pass('attribution names its condition', `failedCondition=${settled.turn.failedCondition}, items=${settled.turn.itemsInPage}`);
+    });
+  }
+
+  // 9. The inspection reads the chat and provably sends nothing.
+  {
+    const profile = profileFor('inspect');
+    await withServer({ MUSE_CHAT_URL: stubUrl('chats'), MUSE_USER_DATA_DIR: profile }, async (client) => {
+      const first = await json(client, 'muse_inspect');
+      assert.equal(first.status, 'ok');
+      assert.equal(first.composerVisible, true, 'the composer is there on a signed-in page');
+      assert.equal(first.items, 0, 'an untouched chat has no items');
+      assert.equal(first.assistantBubbles, 0);
+      assert.equal(first.readOnly.sent, 0);
+      assert.equal(first.readOnly.refusedCalls, 0, 'the inspection never reached for a write');
+      assert.ok(!JSON.stringify(first).includes(profile), 'no profile path in the report');
+      assert.ok(
+        first.newChatAffordances.some((a) => /new chat/i.test(a.name)),
+        `the inspection reports the new-chat control: ${JSON.stringify(first.newChatAffordances)}`
+      );
+      assert.equal(first.chatIdentity.hasQuery, true, 'the chat address carries its id in the query here');
+      assert.ok(first.chatIdentity.shape.includes('<id>'), 'the shape folds ids out');
+
+      const asked = await json(client, 'muse_ask', { prompt: 'one real send' });
+      const done = await poll(client, asked.requestId, ['done']);
+      assert.match(done.reply, /SENDS: 1/, 'the first real send is send number one');
+
+      const second = await json(client, 'muse_inspect');
+      assert.ok(second.items >= 2, `the inspection sees the history (${second.items} items)`);
+      assert.ok(second.assistantBubbles >= 1, 'and the assistant bubble');
+      assert.equal(second.readOnly.sent, 0);
+
+      const again = await json(client, 'muse_ask', { prompt: 'a second real send' });
+      const done2 = await poll(client, again.requestId, ['done']);
+      assert.match(done2.reply, /SENDS: 2/, 'two inspections in between added no send');
+      pass('read-only inspection', `items ${first.items} -> ${second.items}, sends still counted at 2`);
+    });
+  }
+
+  // 10. Signed out: the inspection reports it instead of failing or sending.
+  {
+    const profile = profileFor('inspect-signedout');
+    await withServer({ MUSE_CHAT_URL: stubUrl('signedout'), MUSE_USER_DATA_DIR: profile }, async (client) => {
+      const report = await json(client, 'muse_inspect');
+      assert.equal(report.status, 'ok');
+      assert.equal(report.composerVisible, false, 'no composer on the signed-out page');
+      assert.equal(report.signedOutLikely, true);
+      assert.equal(report.readOnly.sent, 0);
+      pass('inspection on a signed-out profile', 'reported, nothing sent');
+    });
+  }
+
+  // 11. The read-only guard refuses a write instead of quietly doing it.
+  {
+    const { readOnlyPage } = await import(pathToFileURL(path.join(root, 'muse-browser.js')).href);
+    const calls = [];
+    const fake = {
+      innerText: async () => 'text',
+      count: async () => 3,
+      locator: () => fake,
+      click: async () => calls.push('click'),
+      fill: async () => calls.push('fill'),
+      type: async () => calls.push('type'),
+      press: async () => calls.push('press'),
+      evaluate: async () => calls.push('evaluate'),
+      keyboard: { press: async () => calls.push('keyboard.press') },
+    };
+    const { page, state } = readOnlyPage(fake);
+    assert.equal(await page.innerText(), 'text', 'reads pass through');
+    assert.equal(await page.count(), 3);
+    for (const attempt of ['click', 'fill', 'type', 'press', 'evaluate']) {
+      assert.throws(() => page[attempt]('x'), /MUSE_INSPECT_REFUSED/, `${attempt} is refused`);
+    }
+    assert.throws(() => page.locator('#send').click(), /MUSE_INSPECT_REFUSED/, 'a click through a locator is refused');
+    assert.equal(state.refused, 6, 'every refusal is counted');
+    assert.deepEqual(calls, [], 'nothing was actually called');
+    pass('read-only guard', '5 page writes and 1 locator write refused, 0 executed');
+  }
+
+  // 12. Fresh mode: each request gets its own chat, and the chat is what ties the reply to it.
+  {
+    const profile = profileFor('fresh');
+    await withServer(
+      { MUSE_CHAT_URL: stubUrl('chats'), MUSE_USER_DATA_DIR: profile, MUSE_SELECTOR_NEW_CHAT: '#new-chat' },
+      async (client) => {
+        const a = await json(client, 'muse_ask', { prompt: 'first task', mode: 'fresh' });
+        const da = await poll(client, a.requestId, ['done', 'unverified']);
+        const b = await json(client, 'muse_ask', { prompt: 'second task', mode: 'fresh' });
+        const db = await poll(client, b.requestId, ['done', 'unverified']);
+        assert.equal(da.attribution, 'verified', `first request verified: ${JSON.stringify(da.turn)}`);
+        assert.equal(db.attribution, 'verified');
+        assert.equal(da.turn.basis, 'own-chat+single-prompt+stable-text', 'the basis says why it holds');
+        assert.equal(da.chatMode, 'fresh');
+        assert.ok(da.turn.chatIdentityHash, 'the chat is identified');
+        assert.notEqual(da.turn.chatIdentityHash, db.turn.chatIdentityHash, 'each request has its own chat');
+        const chatA = (da.reply.match(/CHAT: (\S+)/) || [])[1];
+        const chatB = (db.reply.match(/CHAT: (\S+)/) || [])[1];
+        assert.ok(chatA && chatB && chatA !== chatB, 'two chats, two replies');
+        assert.equal(da.turn.chatIdentityHeld, true, 'the chat stayed the one this request created');
+        pass('fresh chat per request', `two chats (${chatA} / ${chatB}), both verified`);
+      }
+    );
+  }
+
+  // 13. Fresh mode does not depend on the prompt bubble: a rewritten bubble still verifies.
+  {
+    const profile = profileFor('fresh-rewrite');
+    await withServer(
+      { MUSE_CHAT_URL: stubUrl('chats-rewrite'), MUSE_USER_DATA_DIR: profile, MUSE_SELECTOR_NEW_CHAT: '#new-chat' },
+      async (client) => {
+        const a = await json(client, 'muse_ask', { prompt: 'a bubble that gets rewritten', mode: 'fresh' });
+        const d = await poll(client, a.requestId, ['done', 'unverified']);
+        assert.equal(d.turn.promptItemMatches, false, 'the structural check fails, as it did on the live page');
+        assert.equal(d.attribution, 'verified', 'but the chat is this request\'s, so the reply is its answer');
+        assert.match(d.reply, /CHAT: /);
+        pass('fresh mode does not rely on the prompt bubble', 'structural check false, attribution still verified');
+      }
+    );
+  }
+
+  // 14. The mode is a per-request choice that defaults to the persistent chat.
+  {
+    const profile = profileFor('default-mode');
+    await withServer({ MUSE_CHAT_URL: stubUrl('ok'), MUSE_USER_DATA_DIR: profile }, async (client) => {
+      const asked = await json(client, 'muse_ask', { prompt: 'no mode given' });
+      const done = await poll(client, asked.requestId, ['done']);
+      assert.equal(done.attribution, 'verified');
+      assert.equal(done.chatMode, 'persistent', 'omitting the mode keeps the persistent chat');
+      const bad = await client.callTool({ name: 'ask_muse', arguments: { prompt: 'nonsense mode', mode: 'branchy' } });
+      // An unknown mode is rejected by the schema or by the connector, and nothing is sent either way.
+      if (bad.isError) assert.match(text(bad), /mode|MUSE_CHAT_MODE_INVALID/i);
+      pass('mode defaults to persistent', 'no mode -> persistent chat, verified');
+    });
+  }
+
+  // 15. Fresh mode without a configured new-chat control refuses instead of sending into the main chat.
+  {
+    const profile = profileFor('fresh-unconfigured');
+    await withServer(
+      { MUSE_CHAT_URL: stubUrl('chats'), MUSE_USER_DATA_DIR: profile, MUSE_SELECTOR_NEW_CHAT: '' },
+      async (client) => {
+        const a = await json(client, 'muse_ask', { prompt: 'fresh but unconfigured', mode: 'fresh' });
+        const d = await poll(client, a.requestId, ['failed', 'unverified', 'done']);
+        assert.equal(d.status, 'failed');
+        assert.match(d.error.code, /MUSE_FRESH_CHAT_UNSUPPORTED/);
+        assert.equal(d.reply, null);
+        pass('fresh mode refuses without a control', d.error.code);
+      }
+    );
+  }
+
+  // 16. A request that ran in its own chat is read back from that chat after a restart, with no resend.
+  {
+    const profile = profileFor('fresh-approval');
+    await withServer(
+      {
+        MUSE_CHAT_URL: stubUrl('chats-approval'),
+        MUSE_USER_DATA_DIR: profile,
+        MUSE_SELECTOR_NEW_CHAT: '#new-chat',
+        MUSE_SELECTOR_APPROVAL: '#approval',
+      },
+      async (client) => {
+        const first = await client.callTool({ name: 'ask_muse', arguments: { prompt: 'needs an approval', mode: 'fresh' } });
+        assert.equal(first.isError, true, text(first));
+        assert.match(text(first), /MUSE_NEEDS_APPROVAL/);
+        const id = (text(first).match(/Request id ([0-9a-f]{12})/) || [])[1];
+        assert.ok(id, 'the approval error carries the request id');
+
+        // The browser dies. The turn stays parked in Muse; the record must survive the restart.
+        killPid(await workerPid(client));
+        await new Promise((r) => setTimeout(r, 800));
+
+        const resumed = await client.callTool({
+          name: 'ask_muse',
+          arguments: { prompt: 'needs an approval', mode: 'fresh', resume: id },
+        });
+        const body = text(resumed);
+        assert.ok(!resumed.isError, `resume should read the chat, got: ${body}`);
+        assert.match(body, /CHAT: /, 'the reply came from the chat this request created');
+        assert.match(body, /SENDS: 1/, 'reading it sent nothing');
+        pass('resume by chat identity after a restart', 'one send, read from its own chat');
+      }
+    );
+  }
+
 } finally {
   // A killed worker's browser can still hold its profile files for a moment, especially on Windows.
   for (let attempt = 0; attempt < 10; attempt += 1) {

@@ -52,7 +52,7 @@ await withServer({ mode: 'ok' }, async (client) => {
   const { tools } = await client.listTools();
   // The candidate adds the request protocol beside ask_muse; the surface is checked as a set.
   const names = tools.map((t) => t.name).sort();
-  assert.deepEqual(names, ['ask_muse', 'muse_ask', 'muse_request', 'muse_resume', 'muse_status']);
+  assert.deepEqual(names, ['ask_muse', 'muse_ask', 'muse_inspect', 'muse_request', 'muse_resume', 'muse_status']);
   const tool = tools.find((t) => t.name === 'ask_muse');
   assert.equal(tool.name, 'ask_muse');
   assert.deepEqual(tool.inputSchema.required, ['prompt']);

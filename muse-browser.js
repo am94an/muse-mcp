@@ -99,7 +99,12 @@ export function configFromEnv(env = process.env) {
     settleMs: intFromEnv(env.MUSE_SETTLE_MS, 6000),
     pollMs: 250,
     sendWaitMs: intFromEnv(env.MUSE_SEND_WAIT_MS, 20000),
+    // Which chat a request runs in is a per-request choice, defaulting to the persistent chat so the
+    // existing behaviour and context are unchanged. There is no install-level default to drift from it.
+    defaultChatMode: 'persistent',
     selectors: {
+      // The control that starts a new chat or branch. Empty until muse_inspect reports what the page offers.
+      newChat: env.MUSE_SELECTOR_NEW_CHAT || '',
       items: env.MUSE_SELECTOR_ITEMS || '[data-message-item="true"]',
       input: env.MUSE_SELECTOR_INPUT || 'textarea[placeholder="Message"]',
       send: env.MUSE_SELECTOR_SEND || 'button[aria-label="Send"]',
@@ -268,6 +273,65 @@ async function looksBusy(page, cfg) {
   return null;
 }
 
+const CHAT_MODES = ['fresh', 'persistent'];
+
+/**
+ * What stably names the chat on screen. The address is the strongest handle: it survives a restart and
+ * can be opened again directly. Id-like segments are folded to <id> so a shape can be reported without
+ * copying anyone's conversation link.
+ */
+export function chatIdentityOf(page) {
+  const url = String(page.url());
+  // The shape says how a chat is addressed (path segment, query, hash) with the ids folded out, so it
+  // can be reported. The hash lets two chats be compared without copying either address anywhere.
+  const shape = url
+    .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<id>')
+    .replace(/\/[A-Za-z0-9_-]{10,}(?=[/?#]|$)/g, '/<id>')
+    .replace(/([?&][^=]+=)[^&#]+/g, '$1<id>');
+  return { url, shape, hash: hashText(url).slice(0, 12) };
+}
+
+/**
+ * Start a new chat for this request and return the identity of the chat that is now open. A fresh chat
+ * has to prove it is a different chat: if the address does not change, this request could not be found
+ * again later, so it refuses rather than sending into an unknown chat.
+ */
+async function startFreshChat({ page, cfg, deadline, log }) {
+  if (!cfg.selectors.newChat) {
+    throw new MuseError(
+      'MUSE_FRESH_CHAT_UNSUPPORTED',
+      'fresh mode needs the control that starts a new chat, and none is configured. Run muse_inspect to see ' +
+        'which controls the page offers, set MUSE_SELECTOR_NEW_CHAT to it, then retry. Nothing was sent.'
+    );
+  }
+  const control = page.locator(cfg.selectors.newChat).first();
+  const present = (await control.count()) > 0 && (await control.isVisible().catch(() => false));
+  if (!present) {
+    throw new MuseError(
+      'MUSE_FRESH_CHAT_UNSUPPORTED',
+      `the new-chat control ${JSON.stringify(cfg.selectors.newChat)} is not visible on the page, so no fresh ` +
+        'chat was started and nothing was sent. Run muse_inspect and check MUSE_SELECTOR_NEW_CHAT.'
+    );
+  }
+  const before = chatIdentityOf(page);
+  await control.click();
+  const until = Math.min(deadline, Date.now() + 20000);
+  while (Date.now() < until) {
+    const now = chatIdentityOf(page);
+    if (now.url !== before.url) {
+      log(`fresh chat opened: ${now.shape}`);
+      return now;
+    }
+    await page.waitForTimeout(cfg.pollMs);
+  }
+  throw new MuseError(
+    'MUSE_CHAT_IDENTITY_UNKNOWN',
+    'a new chat was started but the page address did not change, so this request could not be tied to that ' +
+      'chat afterwards. Nothing was sent. Use mode "persistent" for this site, or tell me what identifies a ' +
+      'chat here (run muse_inspect and read its chatIdentity section).'
+  );
+}
+
 /**
  * Send one prompt to the Muse chat and return the assistant reply text.
  * Throws MuseError with an actionable message on every failure path.
@@ -290,11 +354,25 @@ export function launchBrowser(cfg, { timeoutMs = cfg.timeoutMs } = {}) {
  * bubbles must be new, and the joined text must read the same on a second pass. Anything else is
  * "unverified", and an unverified reply is never handed back as the answer.
  */
-async function describeTurn({ page, cfg, items, baselineItems, baselineReplies, promptHash, replyText }) {
-  const basis = 'prompt-item-boundary+new-replies+second-read';
+async function describeTurn({
+  page,
+  cfg,
+  items,
+  baselineItems,
+  baselineReplies,
+  promptHash,
+  replyText,
+  stableWindowMs,
+  mode = 'persistent',
+  identityAtStart = null,
+}) {
+  const basis = mode === 'fresh' ? 'own-chat+single-prompt+stable-text' : 'prompt-item-boundary+new-replies+second-read';
+  const secondReadAt = Date.now();
   let promptItemMatches = false;
+  let boundaryChars = 0;
   try {
     const boundary = (await items.nth(baselineItems).innerText().catch(() => '')).trim();
+    boundaryChars = boundary.length;
     promptItemMatches = hashText(boundary) === promptHash;
   } catch {
     promptItemMatches = false;
@@ -308,22 +386,88 @@ async function describeTurn({ page, cfg, items, baselineItems, baselineReplies, 
   }
   const joined = parts.join('\n\n').trim();
   const textStable = joined === String(replyText).trim();
-  const kind = promptItemMatches && parts.length > 0 && textStable ? 'verified' : 'unverified';
-  return {
+  // In fresh mode the chat is the proof: it was created for this request, so the bubbles in it are this
+  // request's. The prompt-hash check is reported but not required, because Muse may rewrite that bubble.
+  const identityNow = chatIdentityOf(page);
+  const chatIdentityHeld = identityAtStart ? identityNow.url === identityAtStart.url : true;
+  const kind =
+    (mode === 'fresh' ? chatIdentityHeld : promptItemMatches) && parts.length > 0 && textStable
+      ? 'verified'
+      : 'unverified';
+
+  const turn = {
     kind,
     basis,
+    chatMode: mode,
+    chatIdentity: identityAtStart ? identityAtStart.shape : identityNow.shape,
+    chatIdentityHash: identityNow.hash,
+    chatIdentityHeld,
     promptItemMatches,
+    promptItemIndex: baselineItems,
+    boundaryChars,
     replyBubbles: parts.length,
+    baselineReplies,
+    repliesInPage: total,
     textStable,
+    firstReadChars: String(replyText).trim().length,
+    secondReadChars: joined.length,
+    secondReadAt: new Date(secondReadAt).toISOString(),
+    stableWindowMs: Math.max(0, Math.round(stableWindowMs || 0)),
     replyHash: hashText(replyText).slice(0, 16),
   };
+
+  // When a check fails, the counts that would explain it are worth the extra reads. On a verified
+  // turn nothing else is scanned: the page can hold a long history and every read is a round trip.
+  if (kind === 'unverified') {
+    try {
+      const totalItems = await items.count();
+      let promptItems = 0;
+      let emptyItems = 0;
+      for (let i = 0; i < totalItems; i += 1) {
+        const t = (await items.nth(i).innerText().catch(() => '')).trim();
+        if (!t) emptyItems += 1;
+        else if (hashText(t) === promptHash) promptItems += 1;
+      }
+      turn.itemsInPage = totalItems;
+      turn.baselineItems = baselineItems;
+      turn.promptItemsMatchingHash = promptItems;
+      turn.emptyItems = emptyItems;
+    } catch {
+      turn.itemsInPage = null;
+    }
+    turn.failedCondition =
+      mode === 'fresh'
+        ? !chatIdentityHeld
+          ? 'chatIdentity'
+          : parts.length === 0
+            ? 'replyBubbles'
+            : 'textStable'
+        : !promptItemMatches
+          ? 'promptItemMatches'
+          : parts.length === 0
+            ? 'replyBubbles'
+            : 'textStable';
+  }
+  return turn;
 }
 
-export async function askMuse({ prompt, context, cfg, resumeId = null, log = () => {}, onEvent = () => {} }) {
+export async function askMuse({ prompt, context, cfg, resumeId = null, mode = null, log = () => {}, onEvent = () => {} }) {
   const body = String(prompt ?? '').trim();
   if (!body) throw new MuseError('MUSE_EMPTY_PROMPT', 'ask_muse needs a non-empty "prompt".');
   const extra = String(context ?? '').trim();
   const message = extra ? `${extra}\n\n${body}` : body;
+
+  // Which chat this request runs in changes what the reply can be tied to, so the caller says it per
+  // request; persistent keeps the existing chat and the existing behaviour. Every result names its mode.
+  const chatMode = String(mode || cfg.defaultChatMode || 'persistent').trim().toLowerCase();
+  if (!CHAT_MODES.includes(chatMode)) {
+    throw new MuseError(
+      'MUSE_CHAT_MODE_INVALID',
+      `mode must be "fresh" (a new chat per request, so the chat itself proves which reply is this ` +
+        `request's) or "persistent" (the existing chat, where attribution is structural). Got ${JSON.stringify(chatMode)}. ` +
+        'Nothing was sent.'
+    );
+  }
 
   const deadline = Date.now() + cfg.timeoutMs;
   const accountName = cfg.accountName || null;
@@ -411,6 +555,12 @@ export async function askMuse({ prompt, context, cfg, resumeId = null, log = () 
       );
     }
 
+    // fresh mode: this request gets its own chat before anything is typed, so the chat is the proof later.
+    let identity = null;
+    if (chatMode === 'fresh') {
+      identity = await startFreshChat({ page, cfg, deadline, log });
+    }
+
     // A card already open from an earlier task: say so instead of typing into it.
     const before = await visibleOverlays(page);
     const staleApproval = await detectApproval(page, cfg, null);
@@ -434,6 +584,8 @@ export async function askMuse({ prompt, context, cfg, resumeId = null, log = () 
         promptLength,
         occurrence: Math.max(occurrence, 1),
         sentAt: new Date().toISOString(),
+        chatMode,
+        chatIdentity: identity ? identity.url : null,
       });
       log(`waiting for approval (request ${record.id}); resume it with that id, nothing is resent`);
       onEvent({ type: 'waiting-approval', requestId: record.id });
@@ -503,6 +655,9 @@ export async function askMuse({ prompt, context, cfg, resumeId = null, log = () 
               baselineReplies,
               promptHash,
               replyText: text,
+              stableWindowMs: Date.now() - stableSince,
+              mode: chatMode,
+              identityAtStart: identity,
             });
             return { reply: text, turn };
           }
@@ -626,6 +781,66 @@ async function resumeTurn({ resumeId, cfg, accountName, promptHash, promptLength
       throw new MuseError('MUSE_PAGE_LOAD', `the chat did not finish loading at ${cfg.chatUrl}.`);
     }
 
+    // A request that ran in its own chat is read in that chat. The chat is the proof, so nothing is
+    // matched against the prompt and nothing is sent: open it, read the reply, read it again.
+    if (record.chatMode === 'fresh' && record.chatIdentity) {
+      try {
+        await page.goto(record.chatIdentity, { waitUntil: 'domcontentloaded', timeout: Math.min(remaining(deadline), 60000) });
+      } catch (err) {
+        throw new MuseError(
+          'MUSE_CHAT_NOT_FOUND',
+          `the chat this request ran in could not be opened (${err.message}). Nothing was sent; open it in Muse ` +
+            'and read the answer there.'
+        );
+      }
+      const replies = page.locator(cfg.selectors.reply);
+      const readAll = async () => {
+        const total = await replies.count();
+        const found = [];
+        for (let i = 0; i < total; i += 1) {
+          const t = (await replies.nth(i).innerText().catch(() => '')).trim();
+          if (t) found.push(t);
+        }
+        return found;
+      };
+      const until = Math.min(deadline, Date.now() + 20000);
+      let parts = [];
+      while (Date.now() < until) {
+        parts = await readAll();
+        if (parts.length) break;
+        await page.waitForTimeout(cfg.pollMs);
+      }
+      const text = parts.join('\n\n').trim();
+      if (!text) {
+        closePending(cfg.userDataDir, record.id, 'lost');
+        throw new MuseError(
+          'MUSE_APPROVAL_LOST',
+          `request ${record.id} ran in its own chat, and that chat holds no reply, so nothing was read and ` +
+            'nothing was sent. Open the chat in Muse to see what happened.'
+        );
+      }
+      await page.waitForTimeout(500);
+      const second = (await readAll()).join('\n\n').trim();
+      const textStable = second === text;
+      const identityNow = chatIdentityOf(page);
+      const turn = {
+        kind: textStable ? 'verified' : 'unverified',
+        basis: 'own-chat+single-prompt+stable-text',
+        chatMode: 'fresh',
+        chatIdentity: identityNow.shape,
+        chatIdentityHeld: identityNow.url === record.chatIdentity,
+        replyBubbles: parts.length,
+        textStable,
+        firstReadChars: text.length,
+        secondReadChars: second.length,
+        secondReadAt: new Date().toISOString(),
+        ...(textStable ? {} : { failedCondition: 'textStable' }),
+      };
+      closePending(cfg.userDataDir, record.id, turn.kind === 'verified' ? 'done' : 'unverified');
+      log(`read request ${record.id} from its own chat (${parts.length} bubbles, stable=${textStable})`);
+      return { reply: text, turn };
+    }
+
     const items = page.locator(cfg.selectors.items);
     const anchorDeadline = Math.min(deadline, Date.now() + 8000);
     let anchor = -1;
@@ -678,14 +893,44 @@ async function resumeTurn({ resumeId, cfg, accountName, promptHash, promptLength
       await page.waitForTimeout(cfg.pollMs);
     }
     if (sawReply) {
+      // The text is handed back flagged, never as the answer: this chat holds a reply after our prompt,
+      // but nothing in the page ties that reply to this request. The caller decides what to do with it,
+      // and the record stays unsettled so the same prompt is never sent again.
+      const readBubbles = async () => {
+        const total = await items.count();
+        const found = [];
+        for (let i = anchor + 1; i < total; i += 1) {
+          const el = items.nth(i);
+          const role = await el.getAttribute('data-message-role').catch(() => null);
+          if (role !== 'assistant') continue;
+          const t = (await el.innerText().catch(() => '')).trim();
+          if (t) found.push(t);
+        }
+        return found;
+      };
+      const parts = await readBubbles();
+      const text = parts.join('\n\n').trim();
+      await page.waitForTimeout(400);
+      const second = (await readBubbles()).join('\n\n').trim();
+      const identity = chatIdentityOf(page);
+      const turn = {
+        kind: 'unverified',
+        basis: 'prompt-item-boundary+new-replies+second-read',
+        chatMode: 'persistent',
+        chatIdentity: identity.shape,
+        chatIdentityHash: identity.hash,
+        chatIdentityHeld: true,
+        promptItemMatches: true,
+        promptItemIndex: anchor,
+        replyBubbles: parts.length,
+        textStable: second === text,
+        failedCondition: 'turnIdentity',
+        firstReadChars: text.length,
+        secondReadChars: second.length,
+        secondReadAt: new Date().toISOString(),
+      };
       closePending(cfg.userDataDir, record.id, 'unverified');
-      throw new MuseError(
-        'MUSE_RESULT_UNVERIFIED',
-        `something has been written in this conversation after the request, but this connector cannot prove ` +
-          `it belongs to request ${record.id}: the page gives no stable turn identifier, only the message ` +
-          'text, and an earlier identical turn would look the same. So no text is returned as your result, ' +
-          'and nothing was sent. Read the answer in the original Muse conversation.'
-      );
+      return { reply: text, turn };
     }
     const waited = Math.round(cfg.timeoutMs / 1000);
     throw new MuseError(
@@ -748,4 +993,192 @@ export function withHardCap(promise, ms, label = 'ask_muse') {
     );
   });
   return Promise.race([promise, cap]).finally(() => clearTimeout(timer));
+}
+
+// ---------------------------------------------------------------------------
+// Read-only inspection
+// ---------------------------------------------------------------------------
+
+/** The only page methods an inspection may call. Anything else is refused, not silently skipped. */
+const INSPECT_ALLOWED = new Set([
+  'goto',
+  'url',
+  'title',
+  'locator',
+  'count',
+  'nth',
+  'first',
+  'last',
+  'innerText',
+  'getAttribute',
+  'isVisible',
+  'waitForSelector',
+  'waitForLoadState',
+]);
+
+/**
+ * A page you cannot write through. Every property is checked against the allowlist above; a method
+ * that could type, click, press, evaluate or navigate is replaced by a function that throws. Locators
+ * come back wrapped the same way, so locator(...).click() is refused too.
+ */
+export function readOnlyPage(target, allowed = INSPECT_ALLOWED, path = 'page', state = { refused: 0 }) {
+  const wrap = (value) => {
+    if (!value || typeof value !== 'object') return value;
+    // A pending result is returned as it is: only what it resolves to is ever read, and refusing its
+    // own plumbing (.then/.catch) would break ordinary reads.
+    if (typeof value.then === 'function') return value;
+    return new Proxy(value, {
+      get(object, property) {
+        const raw = Reflect.get(object, property);
+        if (typeof raw !== 'function') return raw;
+        if (!allowed.has(property)) {
+          return () => {
+            state.refused += 1;
+            throw new MuseError(
+              'MUSE_INSPECT_REFUSED',
+              `the inspection reached for ${path}.${String(property)}, which is not a read. It stopped instead of ` +
+                'acting, because an inspection must never send, type, click or answer anything.'
+            );
+          };
+        }
+        return (...args) => wrap(raw.apply(object, args));
+      },
+    });
+  };
+  return { page: wrap(target), state };
+}
+
+/**
+ * Look at the chat without touching it: opens the configured profile, goes to the configured URL, and
+ * reports the structure it finds. It cannot send a prompt, answer an approval or resume anything,
+ * because the page it holds refuses every non-read method.
+ */
+export async function inspectChat({ cfg, log = () => {} }) {
+  if (!cfg || !cfg.chatUrl) {
+    throw new MuseError('MUSE_INSPECT_REFUSED', 'there is no configured chat URL to inspect, so nothing was opened.');
+  }
+  const target = cfg.chatUrl;
+  let context = null;
+  try {
+    context = await launchBrowser(cfg);
+    const raw = context.pages()[0] ?? (await context.newPage());
+    const { page, state } = readOnlyPage(raw);
+    // The single navigation an inspection is allowed, and only to the URL already configured.
+    await page.goto(target, { waitUntil: 'domcontentloaded', timeout: 60000 });
+
+    const landed = String(page.url());
+    const samePage = landed.split('?')[0].replace(/\/+$/, '') === target.split('?')[0].replace(/\/+$/, '');
+
+    const items = page.locator(cfg.selectors.items);
+    const itemCount = await items.count();
+    const assistant = page.locator(cfg.selectors.reply);
+    const assistantCount = await assistant.count();
+    const composer = page.locator(cfg.selectors.input);
+    const composerCount = await composer.count();
+    const composerVisible = composerCount > 0 && (await composer.first().isVisible().catch(() => false));
+    const passwordFields = await page.locator('input[type="password"]').count();
+    const overlays = await page.locator('[role="dialog"], [role="alertdialog"], [role="alert"]').count();
+
+    let newestChars = 0;
+    let newestStreamingMarkers = 0;
+    if (assistantCount > 0) {
+      const newest = assistant.nth(assistantCount - 1);
+      newestChars = (await newest.innerText().catch(() => '')).trim().length;
+      if (cfg.selectors.streaming) {
+        newestStreamingMarkers = await newest.locator(cfg.selectors.streaming).count();
+      }
+    }
+
+    // What would let a request be tied to its own chat: a control that starts one, and a handle that
+    // names the chat afterwards. Names and shapes only, never the text of a conversation.
+    const affordances = [];
+    for (const [kind, selector] of [
+      ['button', 'button'],
+      ['link', 'a'],
+      ['role=button', '[role="button"]'],
+    ]) {
+      const controls = page.locator(selector);
+      const total = Math.min(await controls.count().catch(() => 0), 120);
+      for (let i = 0; i < total; i += 1) {
+        const el = controls.nth(i);
+        const label = String((await el.getAttribute('aria-label').catch(() => '')) || '');
+        const body = String((await el.innerText().catch(() => '')) || '');
+        const name = (label || body).replace(/\s+/g, ' ').trim();
+        if (!name || name.length > 60) continue;
+        if (!/new chat|new conversation|new task|branch|fork|sub-?chat|new thread/i.test(name)) continue;
+        const href = await el.getAttribute('href').catch(() => null);
+        affordances.push({
+          kind,
+          name,
+          ...(href ? { hrefShape: href.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<id>').replace(/[A-Za-z0-9_-]{10,}/g, '<id>') } : {}),
+        });
+        if (affordances.length >= 6) break;
+      }
+      if (affordances.length >= 6) break;
+    }
+
+    // Sidebar entries: whether a chat list exists, and what its links look like, without their ids.
+    const sidebarLinks = page.locator('nav a[href], aside a[href], [class*="sidebar" i] a[href]');
+    const sidebarTotal = await sidebarLinks.count().catch(() => 0);
+    const hrefShapes = [];
+    for (let i = 0; i < Math.min(sidebarTotal, 12); i += 1) {
+      const href = await sidebarLinks.nth(i).getAttribute('href').catch(() => null);
+      if (!href) continue;
+      const shape = href.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<id>').replace(/[A-Za-z0-9_-]{10,}/g, '<id>');
+      if (!hrefShapes.includes(shape)) hrefShapes.push(shape);
+      if (hrefShapes.length >= 5) break;
+    }
+
+    const identity = chatIdentityOf(page);
+    const markers = {
+      messageIds: await page.locator('[data-message-id]').count().catch(() => 0),
+      chatIds: await page.locator('[data-chat-id]').count().catch(() => 0),
+      conversationIds: await page.locator('[data-conversation-id]').count().catch(() => 0),
+    };
+
+    // Roles are read for the most recent items only: a long history would be dozens of round trips.
+    const scanFrom = Math.max(0, itemCount - 25);
+    let userItems = 0;
+    let assistantItems = 0;
+    let otherItems = 0;
+    for (let i = scanFrom; i < itemCount; i += 1) {
+      const role = await items.nth(i).getAttribute('data-message-role').catch(() => null);
+      if (role === 'user') userItems += 1;
+      else if (role === 'assistant') assistantItems += 1;
+      else otherItems += 1;
+    }
+
+    log(`inspected ${itemCount} items, ${assistantCount} assistant bubbles, nothing sent`);
+    return {
+      status: 'ok',
+      landedOnConfiguredUrl: samePage,
+      composerVisible,
+      loginFormVisible: passwordFields > 0,
+      signedOutLikely: !composerVisible && itemCount === 0,
+      approvalVisible: overlays > 0,
+      items: itemCount,
+      assistantBubbles: assistantCount,
+      newestAssistantChars: newestChars,
+      newestAssistantStreamingMarkers: newestStreamingMarkers,
+      scanned: { from: scanFrom, to: itemCount, userItems, assistantItems, otherItems },
+      chatIdentity: {
+        shape: identity.shape,
+        pathSegments: new URL(identity.url).pathname.split('/').filter(Boolean).length,
+        hasQuery: new URL(identity.url).search.length > 1,
+        hasHash: new URL(identity.url).hash.length > 1,
+        markers,
+        sidebarLinks: sidebarTotal,
+        sidebarHrefShapes: hrefShapes,
+      },
+      newChatAffordances: affordances,
+      newChatConfigured: Boolean(cfg.selectors.newChat),
+      chatModeConfigured: cfg.defaultChatMode || 'persistent',
+      readOnly: { guard: 'method-allowlist', refusedCalls: state.refused, typed: 0, clicked: 0, sent: 0 },
+    };
+  } catch (err) {
+    if (err instanceof MuseError) throw err;
+    throw new MuseError('MUSE_BROWSER', `inspection failed: ${err.message}`);
+  } finally {
+    if (context) await context.close().catch(() => {});
+  }
 }

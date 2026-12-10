@@ -44,6 +44,9 @@ const store = new RequestStore(STATE_DIR);
 const APPROVAL_CODES = ['MUSE_NEEDS_APPROVAL', 'MUSE_APPROVAL_STILL_WAITING', 'MUSE_APPROVAL_LOST'];
 const waiters = new Map();
 const workers = new Map();
+// Read-only inspections are not requests: they are never stored and never counted as answers.
+const inspections = new Map();
+const touch = (id, patch) => (store.get(id) ? store.update(id, patch) : null);
 
 function notify(id) {
   for (const resolve of waiters.get(id) || []) resolve();
@@ -73,7 +76,54 @@ function waitFor(id, ms) {
   });
 }
 
+/** Why a turn failed attribution, in words, without page text, selectors or paths. */
+function conditionWhy(condition) {
+  if (condition === 'promptItemMatches') {
+    return 'the bubble that carried this prompt no longer holds the prompt text, so the newest replies may belong to another turn';
+  }
+  if (condition === 'replyBubbles') return 'no new assistant bubble appeared after this prompt';
+  if (condition === 'textStable') return 'the reply text changed between the first read and the second';
+  if (condition === 'chatIdentity') {
+    return 'the chat this request was sent to is no longer the chat on the page, so the reply cannot be tied to it';
+  }
+  if (condition === 'turnIdentity') {
+    return (
+      'the page gives no stable identifier for this turn, so the text below may belong to a different turn ' +
+      'in the same chat'
+    );
+  }
+  return 'the turn could not be described';
+}
+
+/** Counts only. This is what makes a failure diagnosable without copying the conversation anywhere. */
+function turnCounts(turn) {
+  turn = turn || {};
+  const parts = [
+    `promptItemMatches=${turn.promptItemMatches}`,
+    `replyBubbles=${turn.replyBubbles}`,
+    `textStable=${turn.textStable}`,
+  ];
+  if (typeof turn.promptItemsMatchingHash === 'number') parts.push(`promptItemsMatchingHash=${turn.promptItemsMatchingHash}`);
+  if (typeof turn.itemsInPage === 'number') parts.push(`itemsInPage=${turn.itemsInPage}`);
+  if (typeof turn.promptItemIndex === 'number') parts.push(`promptItemIndex=${turn.promptItemIndex}`);
+  if (typeof turn.boundaryChars === 'number') parts.push(`boundaryChars=${turn.boundaryChars}`);
+  if (typeof turn.firstReadChars === 'number') parts.push(`firstReadChars=${turn.firstReadChars}`);
+  if (typeof turn.secondReadChars === 'number') parts.push(`secondReadChars=${turn.secondReadChars}`);
+  if (typeof turn.stableWindowMs === 'number') parts.push(`stableWindowMs=${turn.stableWindowMs}`);
+  if (turn.secondReadAt) parts.push(`secondReadAt=${turn.secondReadAt}`);
+  return parts.join(', ');
+}
+
 function onWorkerMessage(worker, msg) {
+  // An inspection has no stored request behind it, so it resolves its own caller and touches nothing.
+  if (msg.type === 'inspect-result' || (msg.type === 'error' && msg.id && inspections.has(msg.id))) {
+    const settle = inspections.get(msg.id);
+    inspections.delete(msg.id);
+    worker.inflight = null;
+    if (settle) settle(msg.type === 'inspect-result' ? { ok: true, report: msg.report } : { ok: false, error: msg });
+    nextInQueue(worker);
+    return;
+  }
   if (msg.type === 'ready') {
     worker.state = 'ready';
     worker.pid = msg.pid || worker.pid || null;
@@ -96,13 +146,17 @@ function onWorkerMessage(worker, msg) {
       // Fail closed: a reply that cannot be tied to this request is not returned as its answer.
       setState(id, 'unverified', {
         turn,
+        // Kept, not returned as a confirmed answer: the text goes back flagged, with its failing check.
+        reply: msg.reply || null,
         stage: 'attribution',
         error: {
           code: 'MUSE_RESULT_UNVERIFIED',
           stage: 'attribution',
           message:
-            'a reply appeared but cannot be proved to belong to this request, so no text is returned. ' +
-            'Read the answer in the original Muse conversation.',
+            'a reply appeared but cannot be tied to this request: ' +
+            `${conditionWhy(turn.failedCondition)}. ` +
+            `Structure only: ${turnCounts(turn)}. No text is returned; read the answer in the original ` +
+            'Muse conversation.',
         },
       });
     }
@@ -174,7 +228,11 @@ function workerFor(target) {
     };
     if (lost && store.get(lost)) {
       const record = store.get(lost);
-      if (record.sentAt) {
+      if (record.status === 'waiting-approval') {
+        // The turn is parked in Muse, not running: it is still waiting for the user. A resume reads it
+        // without sending, so the record stays where it was.
+        setState(lost, 'waiting-approval', { stage: 'browser-restarted', error: worker.lastError });
+      } else if (record.sentAt) {
         // The prompt may have reached Muse: the outcome is unknown, so it is never resent.
         setState(lost, 'uncertain', {
           stage: 'browser-execution',
@@ -229,18 +287,24 @@ const json = (value) => ({ content: [{ type: 'text', text: JSON.stringify(value,
 function dispatch(worker, record, payload) {
   if (worker.inflight) {
     worker.queue.push({ id: record.id, payload });
-    store.update(record.id, { stage: 'queued-behind-another-request' });
+    touch(record.id, { stage: 'queued-behind-another-request' });
     return;
   }
   worker.inflight = record.id;
-  store.update(record.id, { stage: worker.state === 'ready' ? 'browser-ready' : 'browser-starting' });
+  touch(record.id, { stage: worker.state === 'ready' ? 'browser-ready' : 'browser-starting' });
   try {
     worker.child.stdin.write(`${JSON.stringify(payload)}\n`);
   } catch (err) {
-    setState(record.id, 'failed', {
-      stage: 'worker-write',
-      error: { code: 'MUSE_WORKER_WRITE', stage: 'worker-write', message: String(err && err.message) },
-    });
+    const settle = inspections.get(record.id);
+    if (settle) {
+      inspections.delete(record.id);
+      settle({ ok: false, error: { code: 'MUSE_WORKER_WRITE', message: String(err && err.message) } });
+    } else {
+      setState(record.id, 'failed', {
+        stage: 'worker-write',
+        error: { code: 'MUSE_WORKER_WRITE', stage: 'worker-write', message: String(err && err.message) },
+      });
+    }
     worker.inflight = null;
   }
 }
@@ -260,10 +324,12 @@ function hashOfMessage(prompt, context) {
   return createHash('sha256').update(extra ? `${extra}\n\n${body}` : body).digest('hex');
 }
 
-function enqueue({ prompt, context, target, resumeId = null }) {
+function enqueue({ prompt, context, target, resumeId = null, mode = null }) {
   const hash = hashOfMessage(prompt, context);
-  // The persisted dedupe: an unknown outcome for this exact prompt is never sent again, even after a restart.
-  const uncertain = store.byHash(hash, target.name).find((r) => r.status === 'uncertain');
+  // The persisted dedupe: an unknown outcome for this exact prompt is never sent again, even after a
+  // restart. "unverified" counts as unknown: a reply came back that could not be tied to the request,
+  // so whether the request ran is exactly what is unknown. Same rule in both chat modes.
+  const uncertain = store.byHash(hash, target.name).find((r) => r.status === 'uncertain' || r.status === 'unverified');
   if (uncertain) return { refused: uncertain };
 
   const record = store.create({
@@ -271,9 +337,10 @@ function enqueue({ prompt, context, target, resumeId = null }) {
     account: target.name,
     promptChars: String(prompt || '').length,
     resumeId,
+    chatMode: mode || 'persistent',
   });
   const worker = workerFor(target);
-  dispatch(worker, record, { type: resumeId ? 'resume' : 'ask', id: record.id, prompt, context, resumeId });
+  dispatch(worker, record, { type: resumeId ? 'resume' : 'ask', id: record.id, prompt, context, resumeId, mode });
   return { record };
 }
 
@@ -283,7 +350,25 @@ function render(record) {
   if (record.status === 'done' && record.turn && record.turn.kind === 'verified') {
     return { content: [{ type: 'text', text: record.reply }] };
   }
-  if (record.status === 'unverified') return fail(`MUSE_RESULT_UNVERIFIED: ${record.error ? record.error.message : 'the reply could not be tied to this request.'}`);
+  if (record.status === 'unverified') {
+    // The text is returned because the caller asked to decide for itself, but the flag comes first and
+    // says which check failed, so it can never be read as a confirmed answer.
+    const condition = (record.turn && record.turn.failedCondition) || 'unknown';
+    const mode = (record.turn && record.turn.chatMode) || record.chatMode || 'unspecified';
+    return {
+      content: [
+        {
+          type: 'text',
+          text:
+            `UNVERIFIED (${condition}): this text came back from the Muse chat, but it could not be confirmed as ` +
+            `the answer to this request: ${conditionWhy(condition)}. Chat mode: ${mode}. Structure only: ` +
+            `${turnCounts(record.turn)}. Treat it as unconfirmed, and read the conversation in Muse before ` +
+            'acting on it.\n\n' +
+            String(record.reply || ''),
+        },
+      ],
+    };
+  }
   if (record.error) return fail(`${record.error.code}: ${record.error.message}`);
   return fail(
     `MUSE_STILL_RUNNING: request ${record.id} is still ${record.status}. Read it with muse_request and id ${record.id}.`
@@ -317,6 +402,14 @@ server.registerTool(
           'Request id from a MUSE_NEEDS_APPROVAL error. Reads that turn after the user approves it in Muse and ' +
             'never sends the prompt again. Pass the same prompt and context that produced the request.'
         ),
+      mode: z
+        .enum(['fresh', 'persistent'])
+        .optional()
+        .describe(
+          'Which chat the request runs in. "fresh": a new chat is started for this request, so the chat itself ' +
+            'proves which reply belongs to it. "persistent": the existing chat, where attribution is structural ' +
+            'and a reply that cannot be tied to the request comes back flagged unverified.'
+        ),
       account: z
         .string()
         .optional()
@@ -330,7 +423,7 @@ server.registerTool(
         ),
     },
   },
-  async ({ prompt, context, account, resume }) => {
+  async ({ prompt, context, account, resume, mode }) => {
     try {
       const target = resolveAccount(cfg, account);
       const callCfg = { ...cfg, userDataDir: target.userDataDir, chatUrl: target.chatUrl, accountName: target.name };
@@ -341,7 +434,7 @@ server.registerTool(
             `here. Retry with account: "${other}".`
         );
       }
-      const queued = enqueue({ prompt, context, target, resumeId: resume || null });
+      const queued = enqueue({ prompt, context, target, resumeId: resume || null, mode });
       if (queued.refused) {
         return fail(
           `MUSE_OUTCOME_UNCERTAIN: a request with this exact prompt (id ${queued.refused.id}) was sent and its ` +
@@ -371,14 +464,22 @@ server.registerTool(
       'returns the request that is already open.',
     inputSchema: {
       prompt: z.string().min(1).describe('The task or question to send to Muse.'),
+      mode: z
+        .enum(['fresh', 'persistent'])
+        .optional()
+        .describe(
+          'Which chat the request runs in. "fresh": a new chat is started for this request, so the chat itself ' +
+            'proves which reply belongs to it. "persistent": the existing chat, where attribution is structural ' +
+            'and a reply that cannot be tied to the request comes back flagged unverified.'
+        ),
       context: z.string().optional().describe('Optional context prepended to the prompt.'),
       account: z.string().optional().describe('Which account to use, when more than one is configured.'),
     },
   },
-  async ({ prompt, context, account }) => {
+  async ({ prompt, context, account, mode }) => {
     try {
       const target = resolveAccount(cfg, account);
-      const queued = enqueue({ prompt, context, target });
+      const queued = enqueue({ prompt, context, target, mode });
       if (queued.refused) {
         return json({
           requestId: queued.refused.id,
@@ -423,7 +524,11 @@ server.registerTool(
       sentAt: record.sentAt,
       updatedAt: record.updatedAt,
       turn: record.turn,
-      reply: record.status === 'done' && record.turn && record.turn.kind === 'verified' ? record.reply : null,
+      // Verified or not, the text is reported; "attribution" is what says whether it is confirmed.
+      attribution: record.turn ? record.turn.kind : null,
+      chatMode: (record.turn && record.turn.chatMode) || record.chatMode || null,
+      chatIdentity: record.turn ? record.turn.chatIdentity || null : null,
+      reply: ['done', 'unverified'].includes(record.status) ? record.reply || null : null,
       error: record.error,
     });
   }
@@ -492,6 +597,59 @@ server.registerTool(
       stateDir: path.basename(STATE_DIR),
       recovered: Object.values(store.records).filter((r) => r.stage === 'recovered-after-restart').length,
     });
+  }
+);
+
+server.registerTool(
+  'muse_inspect',
+  {
+    title: 'Inspect the chat without sending',
+    description:
+      'Read-only look at the configured Muse chat: opens the saved browser profile, goes to the configured ' +
+      'URL and reports the structure it finds (message items, assistant bubbles, whether a composer or a ' +
+      'login form is showing). It sends no prompt, answers no approval and resumes nothing. If any step ' +
+      'reached for a write, it stops and says so instead of acting.',
+    inputSchema: {
+      account: z.string().optional().describe('Which account profile to open.'),
+      timeoutSeconds: z.number().int().min(5).max(300).optional().describe('How long to wait for the inspection (default 60).'),
+    },
+  },
+  async ({ account, timeoutSeconds }) => {
+    try {
+      const target = resolveAccount(cfg, account);
+      const worker = workerFor(target);
+      const id = `inspect-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const waitMs = (timeoutSeconds ?? 60) * 1000;
+      const outcome = await new Promise((resolve) => {
+        inspections.set(id, resolve);
+        const timer = setTimeout(() => {
+          if (!inspections.has(id)) return;
+          inspections.delete(id);
+          resolve({
+            ok: false,
+            error: {
+              code: 'MUSE_INSPECT_TIMEOUT',
+              message: `the inspection did not finish within ${Math.round(waitMs / 1000)}s. Nothing was sent; ` +
+                'the browser may still be starting, or the profile may be busy with another request.',
+            },
+          });
+        }, waitMs);
+        if (typeof timer.unref === 'function') timer.unref();
+        dispatch(worker, { id }, { type: 'inspect', id });
+      });
+      if (!outcome.ok) {
+        const code = outcome.error && outcome.error.code ? outcome.error.code : 'MUSE_BROWSER';
+        const message = outcome.error && outcome.error.message ? outcome.error.message : 'the inspection failed';
+        return fail(`${code}: ${message}`);
+      }
+      return json({
+        status: 'ok',
+        note: 'read-only: nothing was sent, nothing was answered, nothing was resumed',
+        ...outcome.report,
+      });
+    } catch (err) {
+      return fail(err instanceof MuseError ? err.message : String(err && err.message));
+    }
   }
 );
 
