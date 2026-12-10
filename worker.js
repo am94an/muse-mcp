@@ -82,7 +82,8 @@ async function run(id, payload, stage) {
   }
 }
 
-send({ type: 'ready', account: cfg.accountName, profile: path.basename(cfg.userDataDir || '') });
+// The pid is reported so a client can see which process is serving it, and stop it if it has to.
+send({ type: 'ready', account: cfg.accountName, pid: process.pid });
 
 readline.createInterface({ input: process.stdin }).on('line', (line) => {
   if (!line.trim()) return;
@@ -93,7 +94,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     return;
   }
   if (msg.type === 'ping') {
-    send({ type: 'ready', account: cfg.accountName });
+    send({ type: 'ready', account: cfg.accountName, pid: process.pid });
     return;
   }
   if (msg.type === 'ask') {

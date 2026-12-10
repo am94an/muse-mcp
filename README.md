@@ -55,7 +55,7 @@ what you want when an answer can outlive a client timeout.
 | `muse_ask` | Queues the same task and returns a request id at once. |
 | `muse_request` | Reads one request: state, stage, the reply when it is verified, or the named error. |
 | `muse_resume` | Continues a request the user approved in Muse. It never sends the prompt again. |
-| `muse_status` | Worker readiness per account, the request in flight, and how many are in each state. |
+| `muse_status` | Worker readiness per account (with the worker's pid), the request in flight, and how many are in each state. |
 
 States: `queued`, `sent`, `waiting-approval`, `running`, `done`, `unverified`, `failed`, `uncertain`.
 Queue acceptance is not readiness: `muse_ask` reports `queued` and the worker state as two fields.

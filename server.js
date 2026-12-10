@@ -76,6 +76,7 @@ function waitFor(id, ms) {
 function onWorkerMessage(worker, msg) {
   if (msg.type === 'ready') {
     worker.state = 'ready';
+    worker.pid = msg.pid || worker.pid || null;
     return;
   }
   const id = worker.inflight;
@@ -129,7 +130,7 @@ function workerFor(target) {
   const existing = workers.get(key);
   if (existing && existing.child) return existing;
 
-  const worker = { key, account: target.name || null, child: null, state: 'starting', lastError: null, inflight: null, queue: [] };
+  const worker = { key, account: target.name || null, child: null, state: 'starting', lastError: null, inflight: null, queue: [], pid: null };
   const child = spawn(process.execPath, [path.join(SERVER_DIR, 'worker.js')], {
     stdio: ['pipe', 'pipe', 'pipe'],
     env: {
@@ -479,6 +480,7 @@ server.registerTool(
       accounts[key] = {
         account: worker.account,
         worker: worker.state,
+        pid: worker.pid,
         browser: worker.state === 'ready' ? 'open' : 'not open',
         inFlight: worker.inflight,
         lastError: worker.lastError,

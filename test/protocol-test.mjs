@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
@@ -63,30 +64,32 @@ async function poll(client, id, until = ['done', 'unverified', 'failed', 'uncert
 }
 
 
-/** The worker is found by the profile it was given, then killed: no test hooks in the product. */
-function findWorkerPid(profile) {
-  for (const entry of fs.readdirSync('/proc')) {
-    if (!/^\d+$/.test(entry)) continue;
-    try {
-      const env = fs.readFileSync('/proc/' + entry + '/environ', 'utf8');
-      if (env.split('\0').includes('MUSE_WORKER_PROFILE=' + profile)) return Number(entry);
-    } catch {
-      // gone, or not ours to read
-    }
-  }
-  return null;
-}
-
-async function killWorker(profile) {
-  for (let attempt = 0; attempt < 60; attempt += 1) {
-    const pid = findWorkerPid(profile);
-    if (pid) {
-      process.kill(pid, 'SIGKILL');
-      return pid;
-    }
+/**
+ * The worker's pid comes from muse_status, so the same kill works on every platform: taskkill on
+ * Windows, SIGKILL elsewhere. No test hook in the product, and no /proc dependency.
+ */
+async function workerPid(client, budget = 20000) {
+  const deadline = Date.now() + budget;
+  while (Date.now() < deadline) {
+    const status = await json(client, 'muse_status');
+    const pids = Object.values(status.accounts || {})
+      .map((account) => account.pid)
+      .filter(Boolean);
+    if (pids.length) return pids[0];
     await new Promise((r) => setTimeout(r, 100));
   }
-  throw new Error('no worker process found for this profile');
+  throw new Error('the entry never reported a worker pid');
+}
+
+function killPid(pid) {
+  if (process.platform === 'win32') {
+    const out = spawnSync('taskkill', ['/PID', String(pid), '/F'], { encoding: 'utf8' });
+    if (out.status !== 0 && !/not found|no running instance/i.test(`${out.stdout}${out.stderr}`)) {
+      throw new Error(`taskkill failed: ${out.stdout}${out.stderr}`);
+    }
+    return;
+  }
+  process.kill(pid, 'SIGKILL');
 }
 
 async function waitForStatus(client, id, wanted, budget = 15000) {
@@ -150,10 +153,10 @@ try {
   //    The browser is killed while the composer is still loading, so nothing can have been sent.
   {
     const profile = profileFor('crash-before');
-    if (process.platform === 'linux') {
+    {
       await withServer({ MUSE_CHAT_URL: stubUrl('slowstart'), MUSE_USER_DATA_DIR: profile }, async (client) => {
         const asked = await json(client, 'muse_ask', { prompt: 'never sent' });
-        await killWorker(profile);
+        killPid(await workerPid(client));
         const failed = await poll(client, asked.requestId, ['failed', 'uncertain']);
         assert.equal(failed.status, 'failed', 'nothing was sent, so this is a plain failure');
         assert.equal(failed.sentAt, null);
@@ -168,21 +171,19 @@ try {
         assert.equal(done.status, 'done');
         pass('crash before send', 'failed and retryable, not poisoned');
       });
-    } else {
-      pass('crash before send', 'skipped: no /proc on ' + process.platform);
     }
   }
 
   // 4. A crash after the send is an unknown outcome: it is never resent, and that survives a restart.
   {
     const profile = profileFor('crash-after');
-    if (process.platform === 'linux') {
+    {
       let requestId = null;
       await withServer({ MUSE_CHAT_URL: stubUrl('ok'), MUSE_USER_DATA_DIR: profile }, async (client) => {
         const asked = await json(client, 'muse_ask', { prompt: 'may have run' });
         requestId = asked.requestId;
         await waitForStatus(client, asked.requestId, ['sent']);
-        await killWorker(profile);
+        killPid(await workerPid(client));
         const lost = await poll(client, asked.requestId, ['uncertain', 'failed']);
         assert.equal(lost.status, 'uncertain', 'a crash after sending is an unknown outcome');
         assert.ok(lost.sentAt, 'the state records that the prompt went out');
@@ -201,8 +202,6 @@ try {
         assert.equal(record.status, 'uncertain', 'the persisted state keeps the uncertain outcome');
         pass('crash after send', 'uncertain, refused, and still refused after a restart');
       });
-    } else {
-      pass('crash after send', 'skipped: no /proc on ' + process.platform);
     }
   }
 
@@ -287,7 +286,15 @@ try {
     );
   }
 } finally {
-  fs.rmSync(workspace, { recursive: true, force: true });
+  // A killed worker's browser can still hold its profile files for a moment, especially on Windows.
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      fs.rmSync(workspace, { recursive: true, force: true });
+      break;
+    } catch {
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
 }
 
 console.log(results.join('\n'));
