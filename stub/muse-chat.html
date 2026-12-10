@@ -53,6 +53,12 @@
     document.getElementById('signed-out').style.display = 'block';
     document.getElementById('app').style.display = 'none';
   }
+  if (mode === 'slowstart') {
+    // The composer takes its time: a test can kill the browser while it is still loading, before
+    // anything is sent.
+    document.getElementById('app').style.display = 'none';
+    setTimeout(() => { document.getElementById('app').style.display = 'block'; }, 8000);
+  }
   if (mode === 'login') {
     document.getElementById('login-wall').style.display = 'block';
     document.getElementById('app').style.display = 'none';
@@ -79,7 +85,12 @@
     if (!text) return;
     if (mode === 'nosend') return; // composer swallows the send: nothing reaches the chat
     prompt.value = '';
-    addMessage('user', text);
+    const sentBubble = addMessage('user', text);
+    if (mode === 'rewrite') {
+      // The bubble that carried the prompt changes after it was sent. The structural turn check must
+      // then refuse to attribute the reply to this request: that is the fail-closed path.
+      setTimeout(() => { sentBubble.textContent = 'something else entirely'; }, 200);
+    }
     if (mode === 'silent') return;
     if (mode === 'approval') {
       document.getElementById('approval').style.display = 'block'; // card with a known selector

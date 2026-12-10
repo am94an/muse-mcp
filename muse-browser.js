@@ -272,7 +272,54 @@ async function looksBusy(page, cfg) {
  * Send one prompt to the Muse chat and return the assistant reply text.
  * Throws MuseError with an actionable message on every failure path.
  */
-export async function askMuse({ prompt, context, cfg, resumeId = null, log = () => {} }) {
+/**
+ * The one place a browser is started, so ask, resume and any diagnostic share the same options.
+ */
+export function launchBrowser(cfg, { timeoutMs = cfg.timeoutMs } = {}) {
+  return chromium.launchPersistentContext(cfg.userDataDir, {
+    headless: cfg.headless,
+    viewport: { width: 1280, height: 900 },
+    args: ['--disable-blink-features=AutomationControlled'],
+    timeout: Math.min(timeoutMs, 60000),
+  });
+}
+
+/**
+ * What this reply is allowed to be called. The page exposes no stable per-turn id, so the basis is
+ * structural and says so: the first item after our baseline must be our own prompt, the assistant
+ * bubbles must be new, and the joined text must read the same on a second pass. Anything else is
+ * "unverified", and an unverified reply is never handed back as the answer.
+ */
+async function describeTurn({ page, cfg, items, baselineItems, baselineReplies, promptHash, replyText }) {
+  const basis = 'prompt-item-boundary+new-replies+second-read';
+  let promptItemMatches = false;
+  try {
+    const boundary = (await items.nth(baselineItems).innerText().catch(() => '')).trim();
+    promptItemMatches = hashText(boundary) === promptHash;
+  } catch {
+    promptItemMatches = false;
+  }
+  const replies = page.locator(cfg.selectors.reply);
+  const total = await replies.count();
+  const parts = [];
+  for (let i = baselineReplies; i < total; i += 1) {
+    const t = (await replies.nth(i).innerText().catch(() => '')).trim();
+    if (t) parts.push(t);
+  }
+  const joined = parts.join('\n\n').trim();
+  const textStable = joined === String(replyText).trim();
+  const kind = promptItemMatches && parts.length > 0 && textStable ? 'verified' : 'unverified';
+  return {
+    kind,
+    basis,
+    promptItemMatches,
+    replyBubbles: parts.length,
+    textStable,
+    replyHash: hashText(replyText).slice(0, 16),
+  };
+}
+
+export async function askMuse({ prompt, context, cfg, resumeId = null, log = () => {}, onEvent = () => {} }) {
   const body = String(prompt ?? '').trim();
   if (!body) throw new MuseError('MUSE_EMPTY_PROMPT', 'ask_muse needs a non-empty "prompt".');
   const extra = String(context ?? '').trim();
@@ -314,12 +361,7 @@ export async function askMuse({ prompt, context, cfg, resumeId = null, log = () 
 
   let browserContext = null;
   try {
-    browserContext = await chromium.launchPersistentContext(cfg.userDataDir, {
-      headless: cfg.headless,
-      viewport: { width: 1280, height: 900 },
-      args: ['--disable-blink-features=AutomationControlled'],
-      timeout: Math.min(cfg.timeoutMs, 60000),
-    });
+    browserContext = await launchBrowser(cfg);
     const page = browserContext.pages()[0] ?? (await browserContext.newPage());
 
     try {
@@ -394,6 +436,7 @@ export async function askMuse({ prompt, context, cfg, resumeId = null, log = () 
         sentAt: new Date().toISOString(),
       });
       log(`waiting for approval (request ${record.id}); resume it with that id, nothing is resent`);
+      onEvent({ type: 'waiting-approval', requestId: record.id });
       return approvalError(detail, record.id);
     };
 
@@ -421,6 +464,8 @@ export async function askMuse({ prompt, context, cfg, resumeId = null, log = () 
           `${JSON.stringify(cfg.selectors.send || 'Enter')}. Check MUSE_SELECTOR_SEND and the composer state.`
       );
     }
+
+    onEvent({ type: 'sent', sentAt: new Date().toISOString() });
 
     let lastText = '';
     let stableSince = 0;
@@ -450,7 +495,16 @@ export async function askMuse({ prompt, context, cfg, resumeId = null, log = () 
           const busy = await looksBusy(page, cfg);
           if (!stillStreaming && !busy && Date.now() - stableSince >= cfg.settleMs) {
             log('reply settled');
-            return text;
+            const turn = await describeTurn({
+              page,
+              cfg,
+              items,
+              baselineItems,
+              baselineReplies,
+              promptHash,
+              replyText: text,
+            });
+            return { reply: text, turn };
           }
         }
       }
@@ -550,12 +604,7 @@ async function resumeTurn({ resumeId, cfg, accountName, promptHash, promptLength
 
   let browserContext = null;
   try {
-    browserContext = await chromium.launchPersistentContext(cfg.userDataDir, {
-      headless: cfg.headless,
-      viewport: { width: 1280, height: 900 },
-      args: ['--disable-blink-features=AutomationControlled'],
-      timeout: Math.min(cfg.timeoutMs, 60000),
-    });
+    browserContext = await launchBrowser(cfg);
     const page = browserContext.pages()[0] ?? (await browserContext.newPage());
     try {
       await page.goto(cfg.chatUrl, { waitUntil: 'domcontentloaded', timeout: Math.min(remaining(deadline), 60000) });

@@ -81,7 +81,7 @@ const pass = (name, detail = '') => results.push(`PASS  ${name}${detail ? ` - ${
   await client.connect(transport);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 1);
+    assert.ok(tools.some((t) => t.name === 'ask_muse'), 'ask_muse is advertised');
     const res = await client.callTool({ name: 'ask_muse', arguments: { prompt: 'stripped env check' } });
     const reply = res.content.map((c) => c.text ?? '').join('\n');
     assert.ok(!res.isError, `tool failed in a stripped environment: ${reply}`);

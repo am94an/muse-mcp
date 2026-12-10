@@ -76,9 +76,10 @@ const ask = (client, args) => client.callTool({ name: 'ask_muse', arguments: arg
 await withServer(multiEnv, async (client) => {
   // 1. The tool advertises the account parameter, and prompt is still the only required field.
   const { tools } = await client.listTools();
-  assert.equal(tools.length, 1);
-  assert.deepEqual(tools[0].inputSchema.required, ['prompt']);
-  assert.equal(tools[0].inputSchema.properties.account.type, 'string');
+  const askTool = tools.find((t) => t.name === 'ask_muse');
+  assert.ok(askTool, 'ask_muse is advertised');
+  assert.deepEqual(askTool.inputSchema.required, ['prompt']);
+  assert.equal(askTool.inputSchema.properties.account.type, 'string');
   pass('account parameter is advertised', 'optional, prompt still the only required field');
 
   // 2. Routing: the reply carries the marker of the profile that ran it.
@@ -150,7 +151,7 @@ await withServer(singleEnv, async (client) => {
   //    named error rather than a silent fallback.
   const { tools } = await client.listTools();
   assert.match(
-    tools[0].inputSchema.properties.account.description,
+    tools.find((t) => t.name === 'ask_muse').inputSchema.properties.account.description,
     /Not available/,
     'single-profile mode should say the account parameter is not available'
   );

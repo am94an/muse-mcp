@@ -1,7 +1,8 @@
 # muse-mcp
 
-An MCP server for **Muse** (muse.ai): it exposes one tool, `ask_muse`, that sends a prompt to the
-Muse web chat in a real browser and returns the assistant's reply as text.
+An MCP server for **Muse** (muse.ai): `ask_muse` sends a prompt to the Muse web chat in a real browser
+and returns the assistant's reply as text, and four small tools around it expose the request itself -
+its id, its state, and whether the browser is actually ready.
 
 Muse has no public API and no API key, so this drives the web client the way a person does — Playwright,
 a persistent Chromium profile you sign into once, and the reply read out of the page. It is a stdio
@@ -9,7 +10,9 @@ MCP server: any client that can launch a local MCP server can use it. Built and 
 **Hermes Agent** and **OpenCode**.
 
 - Model Context Protocol server, stdio transport, no network listener
-- One tool, one prompt in, one answer out
+- `ask_muse`: one prompt in, one answer out
+- `muse_ask` and `muse_request`: a request id and its state, so a long answer cannot time a client out
+- `muse_status`: readiness, reported apart from queue acceptance
 - Persistent browser profile: you log in to Muse once
 - Named tool errors instead of silent failures or empty answers
 - Zero configuration beyond the login — the Muse page selectors are built in
@@ -41,6 +44,34 @@ them come back in order. Every failure is an MCP tool error whose message starts
 | `MUSE_PAGE_LOAD` | The chat page did not load. |
 | `MUSE_INPUT_NOT_FOUND` | The composer selector did not match (Muse changed its page). |
 | `MUSE_BROWSER` | Anything else from the browser layer. |
+
+### The request protocol
+
+`ask_muse` is the whole tool for most clients. The other four expose the request it creates, which is
+what you want when an answer can outlive a client timeout.
+
+| Tool | What it does |
+| --- | --- |
+| `muse_ask` | Queues the same task and returns a request id at once. |
+| `muse_request` | Reads one request: state, stage, the reply when it is verified, or the named error. |
+| `muse_resume` | Continues a request the user approved in Muse. It never sends the prompt again. |
+| `muse_status` | Worker readiness per account, the request in flight, and how many are in each state. |
+
+States: `queued`, `sent`, `waiting-approval`, `running`, `done`, `unverified`, `failed`, `uncertain`.
+Queue acceptance is not readiness: `muse_ask` reports `queued` and the worker state as two fields.
+
+Three rules the states exist to enforce:
+
+- **An unknown outcome is never resent.** If the browser dies after the prompt went out, the request
+  becomes `uncertain` and that exact prompt is refused from then on, including after a restart. Check
+  the chat in Muse; repeating it is your decision, made there.
+- **A reply is only returned when it can be tied to the request.** Muse's page exposes no stable
+  per-turn id, so attribution rests on structure: the bubble that carried the prompt must still be
+  there, the reply bubbles must be new, and the text must read the same twice. Otherwise the request
+  ends `unverified` with no text, and the answer stays in the Muse conversation.
+- **State outlives the process.** Requests are stored next to the browser profiles, so a restart closes
+  out whatever it interrupted: a request that had been sent becomes `uncertain`, one that had not
+  becomes `failed` and can be asked again.
 
 ## Requirements
 
@@ -143,7 +174,7 @@ Most clients take a stdio server as a command plus arguments and an environment 
 
 ## Example
 
-The server advertises exactly one tool:
+The server advertises five tools. `ask_muse` is unchanged:
 
 ```json
 {
@@ -176,6 +207,9 @@ and the result:
 { "content": [{ "type": "text", "text": "PONG-1" }] }
 ```
 
+`muse_ask`, `muse_request`, `muse_resume` and `muse_status` are described under
+[the request protocol](#the-request-protocol) above.
+
 That pair is from the first live check against the real Muse chat: the reply bubble was complete and
 visible three seconds after the prompt was sent.
 
@@ -187,8 +221,12 @@ visible three seconds after the prompt was sent.
 4. Waits for a new assistant bubble, then returns it once its text has stopped changing and nothing on
    the page says Muse is still working: no skeleton in the newest bubble, no visible stop control, no
    disabled composer.
-5. Closes the browser. Calls are serialised, because one profile cannot serve two at once, and that
-   profile holds one signed-in account.
+5. Closes the browser. One browser process per account profile serves one call at a time, so calls to
+   the same account queue while calls to different accounts run together.
+
+The MCP entry and the browser are separate processes. `server.js` owns the tools and the request state
+and never loads Playwright; `worker.js` owns the browser. A browser that will not start, hangs or dies
+is therefore a state on a request instead of a dead tool call.
 
 Two behaviours worth knowing:
 
@@ -270,6 +308,10 @@ tool creates no accounts.
 - **Automating your own account carries risk.** Muse's terms may treat scripted traffic as abuse, and
   an account can be limited or suspended. That risk is yours to accept before you use it on an account
   you care about. Nothing here tries to hide the traffic or get past a check.
+- **The turn check is structural, and unproven against the live page.** Muse exposes no stable per-turn
+  id that has been verified, so a reply is tied to its request by the prompt boundary, the new bubbles
+  and a second read. That is why an unverified turn returns no text. Everything here was tested against
+  the local fixture; a Windows run and a live-Muse run are still outstanding.
 - **Not a Muse API client.** It does not call or replay Muse's internal endpoints; it operates the page
   in a browser.
 
@@ -279,15 +321,21 @@ tool creates no accounts.
 npm test
 ```
 
-Fifteen checks, no network. Eleven drive the real server over stdio against `stub/muse-chat.html`, a
-local `file://` fixture that mimics the chat: tool surface, a reply with context, a turn split into two
+59 checks, no network. 48 drive the real server over stdio against `stub/muse-chat.html`, a local
+`file://` fixture that mimics the chat: the tool surface, a reply with context, a turn split into two
 bubbles, a turn that pauses mid-answer with a stop control up, approval by selector, approval found
 with no selector, no reply, a timeout with partial state, a send that never lands, an empty prompt
-rejected by the schema, a missing session. Four more cover the environment repair, including a server
-started with nothing but its `MUSE_*` variables still launching Chromium.
+rejected by the schema, a missing session, and the account and approval paths. Four cover the
+environment repair, including a server started with nothing but its `MUSE_*` variables still launching
+Chromium. Seven cover the request protocol: queue acceptance against readiness, fail-closed
+attribution, a browser killed before and after a send, restart recovery, account isolation, and a
+sanitized launch failure. The crash checks kill the worker process itself, so the product carries no
+test hooks.
 
 ```
-server.js            MCP server, tool registration, error mapping
+server.js            MCP entry: tool registration, request state, error mapping
+worker.js            the browser process: Playwright and one profile per account
+requests.js          durable request state: ids, states, dedupe, restart recovery
 muse-browser.js      Playwright automation and reply extraction
 env-repair.js        fills in a stripped environment before Chromium starts
 login-and-probe.js   one-time login, and a selector probe for when the page changes

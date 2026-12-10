@@ -15,7 +15,10 @@ the client, not the conversation, so the page shows a turn with no answer and no
 
 ## Checking on it later
 
-Call again with `resume: "<request id>"`. A resume only reads; it never sends. These are refused, each
+`muse_request` with the request id shows the state without touching the browser, and `muse_status`
+shows every request at once. To read the turn itself, call `ask_muse` again with
+`resume: "<request id>"` (or `muse_resume` with the same id and prompt). A resume only reads; it never
+sends. These are refused, each
 with a named error and zero sends:
 
 | Situation | Error |
