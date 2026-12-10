@@ -375,7 +375,7 @@ function render(record) {
   );
 }
 
-const server = new McpServer({ name: 'muse-mcp', version: '1.1.0' });
+const server = new McpServer({ name: 'muse-mcp', version: '1.2.0' });
 
 server.registerTool(
   'ask_muse',
