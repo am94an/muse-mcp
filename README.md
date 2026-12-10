@@ -187,7 +187,8 @@ visible three seconds after the prompt was sent.
 4. Waits for a new assistant bubble, then returns it once its text has stopped changing and nothing on
    the page says Muse is still working: no skeleton in the newest bubble, no visible stop control, no
    disabled composer.
-5. Closes the browser. Calls are serialised, because one profile cannot serve two at once.
+5. Closes the browser. Calls are serialised, because one profile cannot serve two at once, and that
+   profile holds one signed-in account.
 
 Two behaviours worth knowing:
 
@@ -229,7 +230,10 @@ Everything is optional; the defaults are the values verified against the live pa
   instead of hanging, but it cannot approve anything for you.
 - **Text only.** Files, images and artifacts Muse creates stay in Muse's own environment. Nothing is
   downloaded, and there is no tool calling: the client does the work, Muse answers.
-- **One call at a time, one browser per call.** A call costs a browser launch and a page load.
+- **One profile, one account, one call at a time.** A call costs a browser launch and a page load, and
+  calls run one after another. The tool uses the single profile `npm run login` created; more than one
+  account showing in Muse's own app does not give it several, and nothing here runs two accounts in
+  parallel. To switch accounts, sign that profile in again.
 - **Automating your own account carries risk.** Muse's terms may treat scripted traffic as abuse, and
   an account can be limited or suspended. That risk is yours to accept before you use it on an account
   you care about. Nothing here tries to hide the traffic or get past a check.
