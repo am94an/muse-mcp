@@ -16,7 +16,7 @@ MCP server: any client that can launch a local MCP server can use it. Built and 
 - `muse_inspect`: a read-only look at the chat, which cannot send anything
 - Persistent browser profile: you log in to Muse once
 - Named tool errors instead of silent failures or empty answers
-- Zero configuration beyond the login — the Muse page selectors are built in
+- Nothing to configure beyond the login in the default mode: the Muse page selectors are built in
 
 ![MCP Inspector connected to muse-mcp, listing the ask_muse tool and its schema](docs/screenshot-tools.png)
 
@@ -31,6 +31,9 @@ MCP server: any client that can launch a local MCP server can use it. Built and 
 | --- | --- | --- | --- |
 | `prompt` | string | yes | The task or question to send to Muse. |
 | `context` | string | no | Context prepended to the prompt, separated by a blank line (file contents, earlier steps, a spec). |
+| `mode` | `persistent` \| `fresh` | no | Which chat the request runs in. Default `persistent`, the existing chat. `fresh` starts a new chat for this request, so the chat itself proves which reply belongs to it. |
+| `resume` | string | no | Request id from a `MUSE_NEEDS_APPROVAL` error. Reads that turn after you approve it in Muse, and never sends the prompt again. |
+| `account` | string | no | Which Muse account, when `MUSE_ACCOUNTS` is set. Each account is its own browser profile. |
 
 Returns the assistant reply as plain text. If a single Muse turn arrives as several bubbles, all of
 them come back in order. Every failure is an MCP tool error whose message starts with a stable code:
@@ -45,6 +48,22 @@ them come back in order. Every failure is an MCP tool error whose message starts
 | `MUSE_PAGE_LOAD` | The chat page did not load. |
 | `MUSE_INPUT_NOT_FOUND` | The composer selector did not match (Muse changed its page). |
 | `MUSE_BROWSER` | Anything else from the browser layer. |
+| `MUSE_RESULT_UNVERIFIED` | A reply came back but could not be tied to the request. The text is included and prefixed `UNVERIFIED (<check>)`, with the failing check named and structural counts only. |
+| `MUSE_NOT_SENT` | The prompt never reached the browser. Nothing was sent, and the same prompt can be asked again. |
+| `MUSE_OUTCOME_UNCERTAIN` | The browser died after the prompt may have gone out. That exact prompt is refused from then on, including after a restart. |
+| `MUSE_APPROVAL_PENDING`, `MUSE_APPROVAL_STILL_WAITING` | Muse is still asking for approval on this request, so nothing new is sent while it is open. |
+| `MUSE_APPROVAL_LOST` | The approval card went away without an approval. Nothing was sent; check the chat in Muse. |
+| `MUSE_STILL_RUNNING` | That request is still in flight. Read it with `muse_request` and the id the error gives. |
+| `MUSE_FRESH_CHAT_UNSUPPORTED` | `fresh` mode was asked for but no control that starts a new chat is configured. Run `muse_inspect`, then set `MUSE_SELECTOR_NEW_CHAT`. Nothing was sent. |
+| `MUSE_CHAT_MODE_INVALID` | `mode` was neither `persistent` nor `fresh`. Nothing was sent. |
+| `MUSE_CHAT_IDENTITY_UNKNOWN` | A new chat was started but the page address did not change, so the request could not be tied to it afterwards. Nothing was sent. |
+| `MUSE_CHAT_NOT_FOUND` | A resume could not find the chat the request recorded. Read the answer in Muse. |
+| `MUSE_INSPECT_REFUSED` | `muse_inspect` reached a step that would type, click or send, so it stopped without touching the page. |
+| `MUSE_UNKNOWN_REQUEST`, `MUSE_REQUEST_OTHER_ACCOUNT` | No request with that id, or the request belongs to another account. Nothing was sent. |
+| `MUSE_REQUEST_PROMPT_MISMATCH`, `MUSE_REQUEST_CLOSED`, `MUSE_REQUEST_EXPIRED`, `MUSE_REQUEST_AMBIGUOUS` | A resume was refused: the prompt does not match the record, the request is already finished, the record is too old to trust, or it cannot be told apart from another one. Nothing was sent. |
+| `MUSE_UNKNOWN_ACCOUNT`, `MUSE_BAD_ACCOUNTS` | The account named is not configured, or `MUSE_ACCOUNTS` has a bad or duplicate name. The error lists the names that are valid. |
+| `MUSE_EMPTY_PROMPT` | `prompt` was empty after trimming. |
+| `MUSE_HARD_CAP` | An internal wait hit its cap and was stopped. The per-call cap is `MUSE_TIMEOUT_MS`. |
 
 ### The request protocol
 
@@ -81,10 +100,11 @@ Three rules the states exist to enforce:
 - **An unknown outcome is never resent.** If the browser dies after the prompt went out, the request
   becomes `uncertain` and that exact prompt is refused from then on, including after a restart. Check
   the chat in Muse; repeating it is your decision, made there.
-- **A reply is only returned when it can be tied to the request.** Muse's page exposes no stable
+- **A reply is only trusted when it can be tied to the request.** Muse's page exposes no stable
   per-turn id, so attribution rests on structure: the bubble that carried the prompt must still be
-  there, the reply bubbles must be new, and the text must read the same twice. Otherwise the request
-  ends `unverified` with no text, and the answer stays in the Muse conversation.
+  there, the reply bubbles must be new, and the text must read the same twice. When that fails the
+  reply still comes back, marked `unverified` and prefixed `UNVERIFIED (<check>)`, so you can decide
+  what to do with text that may belong to an earlier turn. It is never presented as a verified answer.
 - **State outlives the process.** Requests are stored next to the browser profiles, so a restart closes
   out whatever it interrupted: a request that had been sent becomes `uncertain`, one that had not
   becomes `failed` and can be asked again.
@@ -202,7 +222,10 @@ The server advertises five tools. `ask_muse` is unchanged:
         "type": "object",
         "properties": {
           "prompt": { "type": "string", "minLength": 1 },
-          "context": { "type": "string" }
+          "context": { "type": "string" },
+          "mode": { "type": "string", "enum": ["fresh", "persistent"] },
+          "resume": { "type": "string" },
+          "account": { "type": "string" }
         },
         "required": ["prompt"]
       }
@@ -273,6 +296,10 @@ Everything is optional; the defaults are the values verified against the live pa
 | `MUSE_SELECTOR_STOP` | `button[aria-label*="stop" i]` | A visible stop control means still working. |
 | `MUSE_SELECTOR_APPROVAL` | *(empty)* | Optional exact selector for the approval card. |
 | `MUSE_APPROVAL_TEXT` | *(empty)* | Optional regex on page text for the approval prompt. |
+| `MUSE_SELECTOR_NEW_CHAT` | *(empty)* | Control that starts a new chat. Required for `mode: "fresh"`. |
+| `MUSE_SELECTOR_ITEMS` | `[data-message-item="true"]` | Every message in the chat, both roles. |
+| `MUSE_SELECTOR_LOGIN_WALL` | *(empty)* | Optional exact selector for the signed-out page. |
+| `MUSE_STATE_DIR` | `<profile>/.muse-state` | Where request state lives, so it outlives the process. |
 | `MUSE_ACCOUNTS` | *(empty)* | Comma-separated account names, e.g. `work,personal`. One browser profile each. |
 | `MUSE_ACCOUNT_DIR_<NAME>` | `./browser-profile/<name>` | Profile directory for one account. |
 | `MUSE_CHAT_URL_<NAME>` | `MUSE_CHAT_URL` | Page for one account, if it differs. |
@@ -324,10 +351,13 @@ tool creates no accounts.
 - **Automating your own account carries risk.** Muse's terms may treat scripted traffic as abuse, and
   an account can be limited or suspended. That risk is yours to accept before you use it on an account
   you care about. Nothing here tries to hide the traffic or get past a check.
-- **The turn check is structural, and unproven against the live page.** Muse exposes no stable per-turn
-  id that has been verified, so a reply is tied to its request by the prompt boundary, the new bubbles
-  and a second read. That is why an unverified turn returns no text. Everything here was tested against
-  the local fixture; a Windows run and a live-Muse run are still outstanding.
+- **The structural turn check has not held on the live page yet.** Muse exposes no stable per-turn id,
+  so a reply is tied to its request by the prompt boundary, the new bubbles and a second read. Against
+  the local fixture those checks hold. On the one live run so far (10 December 2026) the prompt-bubble
+  check failed on the real page, so a reply that fails them comes back flagged rather than withheld.
+  That is also why `fresh` mode exists: a chat started for the request holds exactly one prompt and one
+  reply, so the chat itself ties the answer to the request. Treat structural attribution in
+  `persistent` mode as unconfirmed on the real page until a live run verifies it.
 - **Not a Muse API client.** It does not call or replay Muse's internal endpoints; it operates the page
   in a browser.
 
@@ -337,16 +367,17 @@ tool creates no accounts.
 npm test
 ```
 
-59 checks, no network. 48 drive the real server over stdio against `stub/muse-chat.html`, a local
-`file://` fixture that mimics the chat: the tool surface, a reply with context, a turn split into two
-bubbles, a turn that pauses mid-answer with a stop control up, approval by selector, approval found
-with no selector, no reply, a timeout with partial state, a send that never lands, an empty prompt
-rejected by the schema, a missing session, and the account and approval paths. Four cover the
-environment repair, including a server started with nothing but its `MUSE_*` variables still launching
-Chromium. Seven cover the request protocol: queue acceptance against readiness, fail-closed
-attribution, a browser killed before and after a send, restart recovery, account isolation, and a
-sanitized launch failure. The crash checks kill the worker process itself, so the product carries no
-test hooks.
+68 checks, no network, none of them against the real Muse. 48 drive the real server over stdio against
+`stub/muse-chat.html`, a local `file://` fixture that mimics the chat: the tool surface, a reply with
+context, a turn split into two bubbles, a turn that pauses mid-answer with a stop control up, approval
+by selector, approval found with no selector, no reply, a timeout with partial state, a send that never
+lands, an empty prompt rejected by the schema, a missing session, and the account and approval paths
+(12 stub, 9 account, 27 approval). Four cover the environment repair, including a server started with
+nothing but its `MUSE_*` variables still launching Chromium. Sixteen cover the request protocol: queue
+acceptance against readiness, attribution both ways (a verified turn, and an unverified one returned
+flagged with the failing check named), `persistent` and `fresh` modes, a browser killed before and
+after a send, restart recovery, resume by chat identity, account isolation, and a sanitized launch
+failure. The crash checks kill the worker process itself, so the product carries no test hooks.
 
 ```
 server.js            MCP entry: tool registration, request state, error mapping

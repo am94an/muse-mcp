@@ -3,7 +3,7 @@
   "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "MCP server for Muse (muse.ai): one ask_muse tool that drives the Muse web chat in a browser and returns the reply as text.",
+  "description": "MCP server for Muse (muse.ai): five tools that drive the Muse web chat in a browser, with a request protocol that outlives a client timeout.",
   "main": "server.js",
   "engines": {
     "node": ">=18"
