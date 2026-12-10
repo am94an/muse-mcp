@@ -33,6 +33,7 @@ async function withServer({ mode, timeoutMs = 30000, env = {} }, fn) {
     },
     stderr: 'pipe',
   });
+  if (process.env.MUSE_TEST_DEBUG) transport.stderr.on('data', (d) => process.stderr.write(d));
   const client = new Client({ name: 'muse-mcp-stub-test', version: '1.0.0' });
   await client.connect(transport);
   try {
@@ -100,17 +101,28 @@ await withServer({ mode: 'login' }, async (client) => {
 });
 
 // 6. Approval card with a known selector -> named error quoting the request.
-await withServer({ mode: 'approval', env: { MUSE_SELECTOR_APPROVAL: '#approval' } }, async (client) => {
+await withServer(
+  {
+    mode: 'approval',
+    env: {
+      MUSE_SELECTOR_APPROVAL: '#approval',
+      MUSE_USER_DATA_DIR: path.join(os.tmpdir(), `muse-mcp-approval-sel-${process.pid}`),
+    },
+  },
+  async (client) => {
   const res = await client.callTool({ name: 'ask_muse', arguments: { prompt: 'read my drive' } });
   const reply = text(res);
   assert.equal(res.isError, true);
   assert.match(reply, /^MUSE_NEEDS_APPROVAL/);
   assert.match(reply, /Google Drive and read report\.md/, 'should report what Muse is asking about');
   pass('approval by selector', reply.slice(0, 70));
-});
+  }
+);
 
 // 7. Approval card with NO selector at all -> still caught structurally, text handed back.
-await withServer({ mode: 'overlay' }, async (client) => {
+await withServer(
+  { mode: 'overlay', env: { MUSE_USER_DATA_DIR: path.join(os.tmpdir(), `muse-mcp-overlay-${process.pid}`) } },
+  async (client) => {
   const started = Date.now();
   const res = await client.callTool({ name: 'ask_muse', arguments: { prompt: 'read my drive' } });
   const reply = text(res);
@@ -120,7 +132,8 @@ await withServer({ mode: 'overlay' }, async (client) => {
   assert.match(reply, /Google Drive and read report\.md/, 'should quote the dialog it found');
   assert.ok(took < 20, `approval should be detected quickly, took ${took}s`);
   pass('approval found without a selector', `detected in ${took}s, quoted the dialog`);
-});
+  }
+);
 
 // 8. Prompt goes out, Muse says nothing -> MUSE_NO_REPLY, not an empty success.
 await withServer({ mode: 'silent', timeoutMs: 5000 }, async (client) => {
@@ -151,7 +164,20 @@ await withServer({ mode: 'nosend', timeoutMs: 30000 }, async (client) => {
   pass('send failure path', reply.slice(0, 70));
 });
 
-// 11. Missing prompt is rejected by the schema, not silently sent.
+// 11. A signed-out profile says so at once, instead of reporting a slow page load.
+await withServer({ mode: 'signedout', timeoutMs: 45000 }, async (client) => {
+  const started = Date.now();
+  const res = await client.callTool({ name: 'ask_muse', arguments: { prompt: 'hello' } });
+  const reply = text(res);
+  const took = Math.round((Date.now() - started) / 1000);
+  assert.equal(res.isError, true);
+  assert.match(reply, /^MUSE_NOT_LOGGED_IN/, `signed-out page should be a login error: ${reply.slice(0, 90)}`);
+  assert.match(reply, /npm run login/);
+  assert.ok(took < 20, `should fail fast, not sit on the 45s composer wait, took ${took}s`);
+  pass('signed-out page is a login error, not a slow page load', `${took}s`);
+});
+
+// 12. Missing prompt is rejected by the schema, not silently sent.
 await withServer({ mode: 'ok' }, async (client) => {
   let rejected = false;
   try {

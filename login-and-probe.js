@@ -4,19 +4,38 @@
 // for MUSE_SELECTOR_INPUT / _SEND / _REPLY. It types nothing and sends nothing.
 import { chromium } from 'playwright';
 import readline from 'node:readline';
-import { configFromEnv } from './muse-browser.js';
+import { configFromEnv, resolveAccount } from './muse-browser.js';
 
 const cfg = configFromEnv();
 
-console.log(`Opening ${cfg.chatUrl} with profile ${cfg.userDataDir}`);
+const flagIndex = process.argv.indexOf('--account');
+const requested = flagIndex > -1 ? process.argv[flagIndex + 1] : null;
+if (cfg.accounts.length && !requested) {
+  console.error(`This server has accounts configured: ${cfg.accounts.map((a) => a.name).join(', ')}.`);
+  console.error('Sign in to one at a time, so each profile keeps its own Muse login:');
+  for (const a of cfg.accounts) {
+    console.error(`  npm run login -- --account ${a.name}    (profile ${a.userDataDir})`);
+  }
+  process.exit(1);
+}
+let target;
+try {
+  target = resolveAccount(cfg, requested);
+} catch (err) {
+  console.error(err && err.message ? err.message : String(err));
+  process.exit(1);
+}
+const label = target.name ? `account "${target.name}"` : 'the default profile';
+
+console.log(`Opening ${target.chatUrl} with ${label} (profile ${target.userDataDir})`);
 console.log('Sign in and open the Muse chat, then come back here and press Enter.\n');
 
-const context = await chromium.launchPersistentContext(cfg.userDataDir, {
+const context = await chromium.launchPersistentContext(target.userDataDir, {
   headless: false,
   viewport: { width: 1280, height: 900 },
 });
 const page = context.pages()[0] ?? (await context.newPage());
-await page.goto(cfg.chatUrl, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch((e) => {
+await page.goto(target.chatUrl, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch((e) => {
   console.error(`could not open the page: ${e.message}`);
 });
 

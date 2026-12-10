@@ -219,6 +219,38 @@ Everything is optional; the defaults are the values verified against the live pa
 | `MUSE_SELECTOR_STOP` | `button[aria-label*="stop" i]` | A visible stop control means still working. |
 | `MUSE_SELECTOR_APPROVAL` | *(empty)* | Optional exact selector for the approval card. |
 | `MUSE_APPROVAL_TEXT` | *(empty)* | Optional regex on page text for the approval prompt. |
+| `MUSE_ACCOUNTS` | *(empty)* | Comma-separated account names, e.g. `work,personal`. One browser profile each. |
+| `MUSE_ACCOUNT_DIR_<NAME>` | `./browser-profile/<name>` | Profile directory for one account. |
+| `MUSE_CHAT_URL_<NAME>` | `MUSE_CHAT_URL` | Page for one account, if it differs. |
+| `MUSE_DEFAULT_ACCOUNT` | first in `MUSE_ACCOUNTS` | Account used when a call does not name one. |
+
+## Several accounts
+
+One Muse login lives in one browser profile, so two accounts means two profiles. Set `MUSE_ACCOUNTS`
+to a comma-separated list of names and the server keeps one Chromium profile per name, each holding
+its own saved login:
+
+```yaml
+env:
+  MUSE_ACCOUNTS: 'work,personal'
+```
+
+Sign in to each one once:
+
+```bash
+npm run login -- --account work
+npm run login -- --account personal
+```
+
+`ask_muse` then takes an optional `account` argument. Calls to different accounts are separate
+browsers, so they can run at the same time; two calls to the same account wait for each other, because
+one profile cannot serve two browsers at once. Naming an account that is not configured fails with
+`MUSE_UNKNOWN_ACCOUNT` and lists the names that are, rather than quietly using the default.
+
+What this does not do. It does not give a single Muse account more throughput, and it does not switch
+accounts inside a page: Muse's web app has no account switcher, so switching means signing that
+profile in again. Whether you may hold more than one Muse account is between you and Muse, and this
+tool creates no accounts.
 
 ## Limitations
 
@@ -230,10 +262,11 @@ Everything is optional; the defaults are the values verified against the live pa
   instead of hanging, but it cannot approve anything for you.
 - **Text only.** Files, images and artifacts Muse creates stay in Muse's own environment. Nothing is
   downloaded, and there is no tool calling: the client does the work, Muse answers.
-- **One profile, one account, one call at a time.** A call costs a browser launch and a page load, and
-  calls run one after another. The tool uses the single profile `npm run login` created; more than one
-  account showing in Muse's own app does not give it several, and nothing here runs two accounts in
-  parallel. To switch accounts, sign that profile in again.
+- **One profile, one account, one call at a time, per account.** A call costs a browser launch and a
+  page load. Without `MUSE_ACCOUNTS` the tool uses the single profile `npm run login` created, and
+  calls run one after another; more than one account showing in Muse's own app does not give it
+  several. With `MUSE_ACCOUNTS`, each account has its own profile, so calls to different accounts run
+  at the same time while calls to one account still queue.
 - **Automating your own account carries risk.** Muse's terms may treat scripted traffic as abuse, and
   an account can be limited or suspended. That risk is yours to accept before you use it on an account
   you care about. Nothing here tries to hide the traffic or get past a check.

@@ -11,7 +11,7 @@
   "scripts": {
     "start": "node server.js",
     "login": "node login-and-probe.js",
-    "test": "node test/stub-test.mjs && node test/env-test.mjs",
+    "test": "node test/stub-test.mjs && node test/accounts-test.mjs && node test/approval-test.mjs && node test/env-test.mjs",
     "setup": "node setup.mjs"
   },
   "dependencies": {

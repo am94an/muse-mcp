@@ -14,6 +14,15 @@ import { chromium } from 'playwright';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  PENDING_TTL_MS,
+  closePending,
+  findUnsettledByHash,
+  hashText,
+  isExpired,
+  readPending,
+  recordPending,
+} from './pending.js';
 
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -38,9 +47,50 @@ export function configFromEnv(env = process.env) {
       approvalRegex = null;
     }
   }
+  const baseDir = env.MUSE_USER_DATA_DIR || path.join(SERVER_DIR, 'browser-profile');
+  const chatUrl = env.MUSE_CHAT_URL || 'https://muse.ai/';
+  // Optional multi-account mode: MUSE_ACCOUNTS names one persistent browser profile per account.
+  // Each name gets its own Chromium user-data dir (its own cookie jar, so its own Muse login), and
+  // calls to different accounts can run at the same time because they are separate browsers.
+  const accounts = [];
+  for (const raw of String(env.MUSE_ACCOUNTS || '').split(',')) {
+    const name = raw.trim();
+    if (!name) continue;
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/.test(name)) {
+      throw new MuseError(
+        'MUSE_BAD_ACCOUNTS',
+        `MUSE_ACCOUNTS has an unusable account name ${JSON.stringify(name)}: use letters, digits, ` +
+          'dashes or underscores, up to 32 characters.'
+      );
+    }
+    if (accounts.some((a) => a.name.toLowerCase() === name.toLowerCase())) {
+      throw new MuseError('MUSE_BAD_ACCOUNTS', `MUSE_ACCOUNTS lists ${JSON.stringify(name)} more than once.`);
+    }
+    const suffix = name.toUpperCase().replace(/[^A-Z0-9]/g, '_');
+    accounts.push({
+      name,
+      userDataDir: env[`MUSE_ACCOUNT_DIR_${suffix}`] || path.join(baseDir, name),
+      chatUrl: env[`MUSE_CHAT_URL_${suffix}`] || chatUrl,
+    });
+  }
+  let defaultAccount = null;
+  if (accounts.length) {
+    const wanted = String(env.MUSE_DEFAULT_ACCOUNT || accounts[0].name).trim();
+    const hit = accounts.find((a) => a.name.toLowerCase() === wanted.toLowerCase());
+    if (!hit) {
+      throw new MuseError(
+        'MUSE_BAD_ACCOUNTS',
+        `MUSE_DEFAULT_ACCOUNT is ${JSON.stringify(wanted)}, which is not one of the configured accounts ` +
+          `(${accounts.map((a) => a.name).join(', ')}).`
+      );
+    }
+    defaultAccount = hit.name;
+  }
   return {
-    chatUrl: env.MUSE_CHAT_URL || 'https://muse.ai/',
-    userDataDir: env.MUSE_USER_DATA_DIR || path.join(SERVER_DIR, 'browser-profile'),
+    chatUrl,
+    userDataDir: baseDir,
+    accounts,
+    defaultAccount,
     headless: String(env.MUSE_HEADLESS ?? 'false').toLowerCase() === 'true',
     // Hard cap per call. Muse tasks that browse or run code can run for minutes: raise it if needed.
     timeoutMs: intFromEnv(env.MUSE_TIMEOUT_MS, 180000),
@@ -129,11 +179,41 @@ async function detectApproval(page, cfg, baselineKeys) {
   return null;
 }
 
-function approvalError(detail) {
+function approvalError(detail, requestId) {
+  const id = requestId ? ` Request id ${requestId}.` : '';
   return new MuseError(
     'MUSE_NEEDS_APPROVAL',
-    'Muse is waiting for your approval in the app, so the task is neither finished nor refused. ' +
-      `What the page is asking: "${detail}". Open the Muse app, approve or decline, then call ask_muse again.`
+    'Muse is waiting for your approval in the Muse client, so the task is neither finished nor refused. ' +
+      `What the page is asking: "${detail}".${id} Approve or deny it in Muse (the Muse app or the Muse web ` +
+      'client), then call ask_muse again with the same prompt and context: it reads the finished turn ' +
+      'instead of sending the prompt again.'
+  );
+}
+
+/** What a signed-out Muse page shows: its own login form at the site root, with no chat composer. */
+async function signedOutHint(page) {
+  try {
+    const form = page.locator(
+      'input[placeholder*="mobile" i], input[placeholder*="email" i], input[type="email"], input[type="tel"]'
+    );
+    if ((await form.count().catch(() => 0)) > 0 && (await form.first().isVisible().catch(() => false))) {
+      return 'a sign-in form (the mobile number or email field)';
+    }
+    const login = page.getByRole('button', { name: /^(log in|sign in|continue with)/i });
+    if ((await login.count().catch(() => 0)) > 0 && (await login.first().isVisible().catch(() => false))) {
+      return 'a "Log in" control';
+    }
+  } catch {
+    /* page changed under us: no hint, the caller keeps its generic message */
+  }
+  return null;
+}
+
+function notLoggedInError(hint, url) {
+  return new MuseError(
+    'MUSE_NOT_LOGGED_IN',
+    `not logged in: the chat never appeared and ${url} shows ${hint}. Sign this browser profile in once ` +
+      '(npm run login, or npm run login -- --account <name> when accounts are configured), then retry.'
   );
 }
 
@@ -192,14 +272,45 @@ async function looksBusy(page, cfg) {
  * Send one prompt to the Muse chat and return the assistant reply text.
  * Throws MuseError with an actionable message on every failure path.
  */
-export async function askMuse({ prompt, context, cfg, log = () => {} }) {
+export async function askMuse({ prompt, context, cfg, resumeId = null, log = () => {} }) {
   const body = String(prompt ?? '').trim();
   if (!body) throw new MuseError('MUSE_EMPTY_PROMPT', 'ask_muse needs a non-empty "prompt".');
   const extra = String(context ?? '').trim();
   const message = extra ? `${extra}\n\n${body}` : body;
 
   const deadline = Date.now() + cfg.timeoutMs;
+  const accountName = cfg.accountName || null;
+  const promptHash = hashText(message);
+  const promptLength = message.length;
   fs.mkdirSync(cfg.userDataDir, { recursive: true });
+
+  // Resuming is explicit and by id: it never sends, and it never guesses which turn was meant.
+  if (resumeId) {
+    return resumeTurn({ resumeId, cfg, accountName, promptHash, promptLength, deadline, log });
+  }
+  // Same prompt already unsettled: refuse to send a second copy. There is no override parameter on
+  // purpose - a caller cannot supply the user's authority to repeat a sensitive action.
+  const unsettled = findUnsettledByHash(cfg.userDataDir, { account: accountName, promptHash });
+  if (unsettled && unsettled.status === 'waiting') {
+    throw new MuseError(
+      'MUSE_APPROVAL_PENDING',
+      `a request with this exact prompt is already waiting for approval (id ${unsettled.id}), so nothing was ` +
+        `sent. Approve or deny it in Muse, then call ask_muse again with resume: "${unsettled.id}" to check on ` +
+        'it. Nothing here can send a second copy while that request is open.'
+    );
+  }
+  if (unsettled) {
+    throw new MuseError(
+      'MUSE_OUTCOME_UNCERTAIN',
+      `a request with this exact prompt (id ${unsettled.id}) was sent and its outcome was never verified ` +
+        `(status: ${unsettled.status}), so nothing was sent now. It may still be waiting for approval, it may ` +
+        'have run, or it may have been answered; this connector cannot tell from the page, and it will not ' +
+        'repeat a sensitive action on an unknown outcome. This guard does not expire and this tool has no ' +
+        'way to clear it, so that request stays with you in the original Muse conversation: check what ' +
+        'happened there, and repeat it there if you want it repeated. Asking again with different words is a ' +
+        'new request the tool cannot connect to this one.'
+    );
+  }
 
   let browserContext = null;
   try {
@@ -238,24 +349,53 @@ export async function askMuse({ prompt, context, cfg, log = () => {} }) {
       }
     }
 
+    // A signed-out profile lands on Muse's login page at the site root: say that, do not wait it out.
+    const early = await signedOutHint(page);
+    if (early) throw notLoggedInError(early, page.url());
+
     // The chat is a single-page app: wait for the composer before counting anything.
-    await page
-      .locator(cfg.selectors.input)
-      .first()
-      .waitFor({ state: 'visible', timeout: Math.min(remaining(deadline), 45000) })
-      .catch(() => {
-        throw new MuseError(
-          'MUSE_PAGE_LOAD',
-          `the chat did not finish loading at ${cfg.chatUrl} (no composer after 45s). ` +
-            'Check MUSE_CHAT_URL, and that the profile is signed in.'
-        );
-      });
+    try {
+      await page
+        .locator(cfg.selectors.input)
+        .first()
+        .waitFor({ state: 'visible', timeout: Math.min(remaining(deadline), 45000) });
+    } catch {
+      const late = await signedOutHint(page);
+      if (late) throw notLoggedInError(late, page.url());
+      throw new MuseError(
+        'MUSE_PAGE_LOAD',
+        `the chat did not finish loading at ${cfg.chatUrl} (no composer after 45s). ` +
+          'Check MUSE_CHAT_URL, and that the profile is signed in.'
+      );
+    }
 
     // A card already open from an earlier task: say so instead of typing into it.
     const before = await visibleOverlays(page);
     const staleApproval = await detectApproval(page, cfg, null);
     if (staleApproval) throw approvalError(staleApproval);
     const baselineOverlayKeys = new Set(before.map((o) => o.key));
+
+    // The prompt has gone out: from here on, an approval card means the turn is waiting, and the
+    // record is what lets a later call read the finished turn instead of sending it again.
+    const rememberApproval = async (detail) => {
+      // Which occurrence of this exact message is ours: needed to find the same turn later.
+      const count = await items.count();
+      let occurrence = 0;
+      for (let i = 0; i < count; i += 1) {
+        const t = (await items.nth(i).innerText().catch(() => '')).trim();
+        if (hashText(t) === promptHash) occurrence += 1;
+      }
+      const record = recordPending({
+        profileDir: cfg.userDataDir,
+        account: accountName,
+        promptHash,
+        promptLength,
+        occurrence: Math.max(occurrence, 1),
+        sentAt: new Date().toISOString(),
+      });
+      log(`waiting for approval (request ${record.id}); resume it with that id, nothing is resent`);
+      return approvalError(detail, record.id);
+    };
 
     const items = page.locator(cfg.selectors.items);
     const replies = page.locator(cfg.selectors.reply);
@@ -271,7 +411,7 @@ export async function askMuse({ prompt, context, cfg, log = () => {} }) {
     while (Date.now() < sendDeadline) {
       if ((await items.count()) > baselineItems) break;
       const approval = await detectApproval(page, cfg, baselineOverlayKeys);
-      if (approval) throw approvalError(approval);
+      if (approval) throw await rememberApproval(approval);
       await page.waitForTimeout(cfg.pollMs);
     }
     if ((await items.count()) <= baselineItems) {
@@ -287,7 +427,7 @@ export async function askMuse({ prompt, context, cfg, log = () => {} }) {
     let sawReply = false;
     while (Date.now() < deadline) {
       const approval = await detectApproval(page, cfg, baselineOverlayKeys);
-      if (approval) throw approvalError(approval);
+      if (approval) throw await rememberApproval(approval);
 
       const count = await replies.count();
       if (count > baselineReplies) {
@@ -343,12 +483,211 @@ export async function askMuse({ prompt, context, cfg, log = () => {} }) {
   }
 }
 
-// One browser profile cannot serve two calls at once: serialise them.
-let chain = Promise.resolve();
-export function askMuseQueued(args) {
-  const run = chain.then(() => askMuse(args));
-  chain = run.catch(() => {});
+/** The same request id living under another configured account, if any. */
+function otherAccountFor(cfg, resumeId, currentDir) {
+  for (const a of cfg.accounts || []) {
+    if (a.userDataDir === currentDir) continue;
+    if (readPending(a.userDataDir, resumeId)) return a.name;
+  }
+  return null;
+}
+
+/**
+ * Read the turn a request left waiting. It never types and never sends: every failure here is a named
+ * error and nothing reaches Muse.
+ */
+async function resumeTurn({ resumeId, cfg, accountName, promptHash, promptLength, deadline, log }) {
+  const record = readPending(cfg.userDataDir, resumeId);
+  if (!record) {
+    const other = otherAccountFor(cfg, resumeId, cfg.userDataDir);
+    if (other) {
+      throw new MuseError(
+        'MUSE_REQUEST_OTHER_ACCOUNT',
+        `request ${resumeId} belongs to account "${other}", so nothing was sent here. Retry with account: "${other}".`
+      );
+    }
+    throw new MuseError(
+      'MUSE_UNKNOWN_REQUEST',
+      `there is no request ${resumeId} in this profile, so nothing was sent. Check the id, or call ask_muse ` +
+        'without resume to send a new request.'
+    );
+  }
+  if ((record.account || null) !== (accountName || null)) {
+    throw new MuseError(
+      'MUSE_REQUEST_OTHER_ACCOUNT',
+      `request ${resumeId} belongs to account "${record.account}", so nothing was sent here. Retry with ` +
+        `account: "${record.account}".`
+    );
+  }
+  if (record.promptHash !== promptHash || record.promptLength !== promptLength) {
+    throw new MuseError(
+      'MUSE_REQUEST_PROMPT_MISMATCH',
+      `request ${resumeId} was sent with a different prompt, so nothing was sent. Pass resume with the same ` +
+        'prompt and context that produced the request.'
+    );
+  }
+  if (record.status !== 'waiting') {
+    const uncertain = record.status === 'unverified';
+    throw new MuseError(
+      'MUSE_REQUEST_CLOSED',
+      `request ${resumeId} is already ${record.status}, so nothing was sent. ` +
+        (uncertain
+          ? 'Its outcome was never verified, so read the conversation in Muse; this connector will not send a ' +
+            'second copy of a request whose outcome is unknown.'
+          : 'To ask again, call ask_muse without resume.')
+    );
+  }
+  if (isExpired(record)) {
+    closePending(cfg.userDataDir, record.id, 'expired');
+    const minutes = Math.round(PENDING_TTL_MS / 60000);
+    throw new MuseError(
+      'MUSE_REQUEST_EXPIRED',
+      `request ${resumeId} is older than ${minutes} minutes and can no longer be matched to a turn, so ` +
+        'nothing was sent. Read the result in Muse: this record still blocks an identical prompt from being ' +
+        'sent again, because the request may have run, and this tool has no way to clear it.'
+    );
+  }
+
+  let browserContext = null;
+  try {
+    browserContext = await chromium.launchPersistentContext(cfg.userDataDir, {
+      headless: cfg.headless,
+      viewport: { width: 1280, height: 900 },
+      args: ['--disable-blink-features=AutomationControlled'],
+      timeout: Math.min(cfg.timeoutMs, 60000),
+    });
+    const page = browserContext.pages()[0] ?? (await browserContext.newPage());
+    try {
+      await page.goto(cfg.chatUrl, { waitUntil: 'domcontentloaded', timeout: Math.min(remaining(deadline), 60000) });
+    } catch (err) {
+      throw new MuseError('MUSE_PAGE_LOAD', `page did not load: ${cfg.chatUrl} (${err.message})`);
+    }
+    log(`resuming request ${record.id} for account ${accountName || 'default'}; nothing is being sent`);
+
+    if (/[\/](login|signin|sign-in|auth)(\/|$|\?)/i.test(page.url())) {
+      throw new MuseError('MUSE_NOT_LOGGED_IN', `not logged in: Muse redirected to ${page.url()}. Sign this profile in, then retry.`);
+    }
+    const early = await signedOutHint(page);
+    if (early) throw notLoggedInError(early, page.url());
+    try {
+      await page.locator(cfg.selectors.input).first().waitFor({ state: 'visible', timeout: Math.min(remaining(deadline), 45000) });
+    } catch {
+      const late = await signedOutHint(page);
+      if (late) throw notLoggedInError(late, page.url());
+      throw new MuseError('MUSE_PAGE_LOAD', `the chat did not finish loading at ${cfg.chatUrl}.`);
+    }
+
+    const items = page.locator(cfg.selectors.items);
+    const anchorDeadline = Math.min(deadline, Date.now() + 8000);
+    let anchor = -1;
+    while (anchor === -1 && Date.now() < anchorDeadline) {
+      const total = await items.count();
+      const matches = [];
+      for (let i = 0; i < total; i += 1) {
+        const t = (await items.nth(i).innerText().catch(() => '')).trim();
+        if (hashText(t) === promptHash) matches.push(i);
+      }
+      if (matches.length > record.occurrence) {
+        throw new MuseError(
+          'MUSE_REQUEST_AMBIGUOUS',
+          `this conversation now holds ${matches.length} copies of that message but the request was the ` +
+            `${record.occurrence}, so there is no single turn to read and nothing was sent. Read the result in ` +
+            'Muse, then call ask_muse without resume if you need to ask again.'
+        );
+      }
+      if (matches.length === record.occurrence) anchor = matches[record.occurrence - 1];
+      else await page.waitForTimeout(cfg.pollMs);
+    }
+    if (anchor === -1) {
+      closePending(cfg.userDataDir, record.id, 'lost');
+      throw new MuseError(
+        'MUSE_APPROVAL_LOST',
+        `request ${record.id} is no longer in this conversation, so there is nothing to resume and nothing ` +
+          'was sent. Call ask_muse without resume to send it as a new request.'
+      );
+    }
+
+    // A reply appearing here is NOT returned as the answer to this request. The browser exposes no
+    // stable per-turn id that has been verified, so a reply could only be attributed by the message text,
+    // and an identical earlier turn would then be passed off as this one. Refuse, and send nothing.
+    let sawReply = false;
+    while (Date.now() < deadline) {
+      const approval = await detectApproval(page, cfg, null);
+      if (approval) throw approvalError(approval, record.id);
+      const total = await items.count();
+      for (let i = anchor + 1; i < total; i += 1) {
+        const el = items.nth(i);
+        const role = await el.getAttribute('data-message-role').catch(() => null);
+        if (role !== 'assistant') continue;
+        const t = (await el.innerText().catch(() => '')).trim();
+        if (t) {
+          sawReply = true;
+          break;
+        }
+      }
+      if (sawReply) break;
+      await page.waitForTimeout(cfg.pollMs);
+    }
+    if (sawReply) {
+      closePending(cfg.userDataDir, record.id, 'unverified');
+      throw new MuseError(
+        'MUSE_RESULT_UNVERIFIED',
+        `something has been written in this conversation after the request, but this connector cannot prove ` +
+          `it belongs to request ${record.id}: the page gives no stable turn identifier, only the message ` +
+          'text, and an earlier identical turn would look the same. So no text is returned as your result, ' +
+          'and nothing was sent. Read the answer in the original Muse conversation.'
+      );
+    }
+    const waited = Math.round(cfg.timeoutMs / 1000);
+    throw new MuseError(
+      'MUSE_APPROVAL_STILL_WAITING',
+      `request ${record.id} is still waiting for approval after ${waited}s and nothing was sent. Approve or ` +
+        `deny it in Muse, then call ask_muse again with resume: "${record.id}".`
+    );
+  } catch (err) {
+    if (err instanceof MuseError) throw err;
+    throw new MuseError('MUSE_BROWSER', `browser automation failed while resuming: ${err.message}`);
+  } finally {
+    if (browserContext) await browserContext.close().catch(() => {});
+  }
+}
+
+// One browser profile cannot serve two calls at once, so calls are serialised PER PROFILE.
+// Different accounts use different profiles (different browsers), so they do not wait for each other.
+const queues = new Map();
+export function askMuseQueued({ accountKey = 'default', ...args }) {
+  const previous = queues.get(accountKey) || Promise.resolve();
+  const run = previous.then(() => askMuse(args));
+  queues.set(accountKey, run.catch(() => {}));
   return run;
+}
+
+/**
+ * Pick the account a call runs as. Without MUSE_ACCOUNTS this is the single default profile, so the
+ * server behaves exactly as before. With it, an unknown name is a named error, never a silent fallback.
+ */
+export function resolveAccount(cfg, requested) {
+  const names = cfg.accounts.map((a) => a.name);
+  if (!cfg.accounts.length) {
+    if (requested) {
+      throw new MuseError(
+        'MUSE_UNKNOWN_ACCOUNT',
+        `this server has no accounts configured, so ${JSON.stringify(requested)} cannot be used. ` +
+          'Set MUSE_ACCOUNTS to a comma-separated list of account names to turn multi-account mode on.'
+      );
+    }
+    return { name: null, userDataDir: cfg.userDataDir, chatUrl: cfg.chatUrl, accountKey: 'default' };
+  }
+  const name = String(requested || cfg.defaultAccount);
+  const hit = cfg.accounts.find((a) => a.name.toLowerCase() === name.toLowerCase());
+  if (!hit) {
+    throw new MuseError(
+      'MUSE_UNKNOWN_ACCOUNT',
+      `no account named ${JSON.stringify(name)}. Configured accounts: ${names.join(', ')}. ` +
+        'Each one needs its own one-time login: npm run login -- --account <name>.'
+    );
+  }
+  return { ...hit, accountKey: hit.name };
 }
 
 export function withHardCap(promise, ms, label = 'ask_muse') {

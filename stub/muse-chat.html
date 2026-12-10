@@ -20,6 +20,11 @@
 <body>
 <header>Muse chat - STUB FIXTURE (no network, no Muse servers)</header>
 <div id="login-wall">Please sign in to continue.</div>
+<div id="signed-out" style="display:none;padding:40px;max-width:420px">
+  <h2>Log in or create an account</h2>
+  <input id="identifier" type="email" placeholder="Mobile number or email" style="width:100%;padding:8px;font:inherit" />
+  <button id="login-btn" type="button">Log in</button>
+</div>
 <div id="overlay" role="dialog" aria-modal="true" style="display:none;border:2px solid #c60;padding:16px;margin:12px;background:#fff">Muse wants to connect to Google Drive and read report.md before it can continue. <button id="approve">Approve</button> <button id="deny">Deny</button></div>
 <div id="approval" style="display:none;border:2px solid #c60;padding:12px;margin:12px;background:#fff8e6">Approve: Muse wants to connect to Google Drive and read report.md before it can continue.</div>
 <div id="app">
@@ -31,11 +36,23 @@
   </div>
 </div>
 <script>
-  const mode = new URLSearchParams(location.search).get('mode') || 'ok';
+  const params = new URLSearchParams(location.search);
+  const mode = params.get('mode') || 'ok';
+  // Per-profile marker: localStorage lives inside one Chromium user-data dir, so a value written here
+  // proves which profile served the call. Used by test/accounts-test.mjs to check account isolation.
+  const tagParam = params.get('tag');
+  if (tagParam !== null) localStorage.setItem('muse-stub-tag', tagParam);
+  const tag = localStorage.getItem('muse-stub-tag') || 'no-tag';
+  const delayMs = Math.max(0, Number(params.get('delay') || 0));
   const messages = document.getElementById('messages');
   const prompt = document.getElementById('prompt');
   const send = document.getElementById('send');
 
+  if (mode === 'signedout') {
+    // What muse.ai shows a browser that is not signed in: a login form at the site root, no composer.
+    document.getElementById('signed-out').style.display = 'block';
+    document.getElementById('app').style.display = 'none';
+  }
   if (mode === 'login') {
     document.getElementById('login-wall').style.display = 'block';
     document.getElementById('app').style.display = 'none';
@@ -89,11 +106,26 @@
       return;
     }
 
+    const sends = Number(localStorage.getItem('muse-stub-sends') || 0) + 1;
+    localStorage.setItem('muse-stub-sends', String(sends));
+    const canned =
+      'ACCOUNT-TAG: ' + tag + '\nSENDS: ' + sends + '\nSTUB REPLY. I received ' + text.length + ' characters. First line of what I got: ' +
+      text.split('\n')[0].slice(0, 120) + '\nEcho of the whole prompt follows:\n' + text;
+
+    if (mode === 'approval-then-reply') {
+      // The turn stops for an approval that is answered in the Muse client, not here. The conversation
+      // keeps the turn; a later page load finishes it. This is what the resume path has to read.
+      localStorage.setItem(
+        'muse-stub-pending',
+        JSON.stringify({ text: text, reply: canned, completesAt: Date.now() + (delayMs || 6000) })
+      );
+      document.getElementById('approval').style.display = 'block';
+      return;
+    }
+
+    const emit = () => {
     const reply = addMessage('assistant', '');
     reply.dataset.streaming = 'true';
-    const canned =
-      'STUB REPLY. I received ' + text.length + ' characters. First line of what I got: ' +
-      text.split('\n')[0].slice(0, 120) + '\nEcho of the whole prompt follows:\n' + text;
     const step = mode === 'slow' ? 400 : 120;
     let i = 0;
     const timer = setInterval(() => {
@@ -111,6 +143,36 @@
         }
       }
     }, step);
+    };
+    if (delayMs > 0) setTimeout(emit, delayMs); else emit();
+  }
+  // Restore a turn left waiting for approval: the conversation keeps it, the page does not.
+  if (params.get('forget') === '1') localStorage.removeItem('muse-stub-pending');
+  if (params.get('impostor') === '1') {
+    // An earlier, identical request with its own reply, and no trace of the turn that was waiting.
+    const stale = localStorage.getItem('muse-stub-pending');
+    if (stale) {
+      const parsed = JSON.parse(stale);
+      localStorage.removeItem('muse-stub-pending');
+      addMessage('user', parsed.text);
+      addMessage('assistant', 'OLD TURN REPLY from an earlier identical request');
+    }
+  }
+  const pendingRaw = localStorage.getItem('muse-stub-pending');
+  if (pendingRaw) {
+    try {
+      const p = JSON.parse(pendingRaw);
+      addMessage('user', p.text);
+      if (Date.now() >= p.completesAt) {
+        localStorage.removeItem('muse-stub-pending');
+        const done = addMessage('assistant', p.reply);
+        done.dataset.done = 'true';
+      } else {
+        document.getElementById('approval').style.display = 'block';
+      }
+    } catch (e) {
+      localStorage.removeItem('muse-stub-pending');
+    }
   }
 </script>
 </body>
