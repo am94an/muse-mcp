@@ -1,0 +1,41 @@
+diff --git a/tools/mcp_tool.py b/tools/mcp_tool.py
+index 5cb72c1d97..fa5b817d48 100644
+--- a/tools/mcp_tool.py
++++ b/tools/mcp_tool.py
+@@ -17,6 +17,7 @@ import inspect
+ import logging
+ import os
+ import sys
++import sysconfig
+ import threading
+ import time
+ from typing import Any, Callable, Dict, List, Optional, Set
+@@ -151,10 +152,28 @@ def _ensure_mcp_sdk() -> bool:
+     global _JSONRPC_METHOD_NOT_FOUND
+     if not _MCP_AVAILABLE:
+         return False
++    mcp_recovery = False
++    if sys.modules.get("mcp") is None:
++        purelib = sysconfig.get_paths().get("purelib") or ""
++        if purelib and os.path.isdir(os.path.join(purelib, "mcp")):
++            # A shadowing package earlier on sys.path must not mask this environment's MCP SDK.
++            sys.path.insert(0, purelib)
++            importlib.invalidate_caches()
++            mcp_recovery = True
+     if _MCP_SDK_IMPORT_ATTEMPTED or ClientSession is not None:
++        if _MCP_AVAILABLE and mcp_recovery:
++            _import_sdk_names("mcp", ("ClientSession", "StdioServerParameters"))
++            _import_sdk_names("mcp.client.stdio", ("stdio_client",))
++        elif _MCP_AVAILABLE and "StdioServerParameters" not in globals():
++            _import_sdk_names("mcp", ("StdioServerParameters",))
+         return _MCP_AVAILABLE
+     with _MCP_SDK_IMPORT_LOCK:
+         if _MCP_SDK_IMPORT_ATTEMPTED or ClientSession is not None:
++            if _MCP_AVAILABLE and mcp_recovery:
++                _import_sdk_names("mcp", ("ClientSession", "StdioServerParameters"))
++                _import_sdk_names("mcp.client.stdio", ("stdio_client",))
++            elif _MCP_AVAILABLE and "StdioServerParameters" not in globals():
++                _import_sdk_names("mcp", ("StdioServerParameters",))
+             return _MCP_AVAILABLE
+         if (_import_sdk_names("mcp", ("ClientSession", "StdioServerParameters"))
+                 and _import_sdk_names("mcp.client.stdio", ("stdio_client",))):
