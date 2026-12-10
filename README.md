@@ -1,8 +1,8 @@
 # muse-mcp
 
 An MCP server for **Muse** (muse.ai): `ask_muse` sends a prompt to the Muse web chat in a real browser
-and returns the assistant's reply as text, and four small tools around it expose the request itself -
-its id, its state, and whether the browser is actually ready.
+and returns the assistant's reply as text, and five small tools around it expose the request itself -
+its id, its state, whether the browser is actually ready, and a read-only look at the chat.
 
 Muse has no public API and no API key, so this drives the web client the way a person does — Playwright,
 a persistent Chromium profile you sign into once, and the reply read out of the page. It is a stdio
@@ -67,7 +67,7 @@ them come back in order. Every failure is an MCP tool error whose message starts
 
 ### The request protocol
 
-`ask_muse` is the whole tool for most clients. The other four expose the request it creates, which is
+`ask_muse` is the whole tool for most clients. The other five expose the request it creates, which is
 what you want when an answer can outlive a client timeout.
 
 | Tool | What it does |
@@ -210,7 +210,7 @@ Most clients take a stdio server as a command plus arguments and an environment 
 
 ## Example
 
-The server advertises five tools. `ask_muse` is unchanged:
+The server advertises six tools. `ask_muse` is unchanged:
 
 ```json
 {
