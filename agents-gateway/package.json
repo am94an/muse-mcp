@@ -1,0 +1,16 @@
+{
+  "name": "agents-gateway",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Local Muse + Instinct gateway with a visual agent office",
+  "main": "gateway.js",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/*.test.mjs"
+  },
+  "license": "MIT"
+}
